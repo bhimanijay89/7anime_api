@@ -6,6 +6,23 @@ const DEFAULT_UA =
 
 const BLOCKED_ASSET_RE = /\.(?:js|mjs|css|woff2?|ttf|otf|eot|svg|html?)(?:$|\?)/i;
 
+function isObfuscatedMediaCdnUrl(urlObj) {
+  const host = urlObj.hostname.toLowerCase();
+  const path = urlObj.pathname.toLowerCase();
+  return (
+    (/^as-cdn\d*\.[a-z0-9-]+$/i.test(host) && path.startsWith("/p/"))
+    || (host.includes("ravok") && path.includes("/hls/"))
+  );
+}
+
+export function isBlockedAssetUrl(urlObj, fromPlaylist = false) {
+  if (isObfuscatedMediaCdnUrl(urlObj)) return false;
+  if (fromPlaylist) {
+    return /\.html?(?:$|\?)/i.test(urlObj.pathname);
+  }
+  return BLOCKED_ASSET_RE.test(urlObj.pathname);
+}
+
 function corsHeaders(extra = {}) {
   return {
     "Access-Control-Allow-Origin": "*",
@@ -77,8 +94,12 @@ function rewritePlaylist(text, parentUrl, requestOrigin, referer, ua) {
     try {
       const abs = new URL(rawUri, parentUrl);
       if (abs.protocol !== "http:" && abs.protocol !== "https:") return rawUri;
-      if (BLOCKED_ASSET_RE.test(abs.pathname)) return rawUri;
-      return buildHlsProxyUrl(requestOrigin, abs.href, referer, ua);
+      if (isBlockedAssetUrl(abs, true)) return rawUri;
+      const proxied = buildHlsProxyUrl(requestOrigin, abs.href, referer, ua);
+      if (!proxied) return rawUri;
+      const u = new URL(proxied);
+      u.searchParams.set("seg", "1");
+      return u.href;
     } catch {
       return rawUri;
     }
@@ -136,7 +157,8 @@ export async function handleHlsProxy(request) {
     return jsonError("Invalid target URL", 400);
   }
 
-  if (BLOCKED_ASSET_RE.test(target.pathname)) {
+  const fromPlaylist = reqUrl.searchParams.get("seg") === "1";
+  if (isBlockedAssetUrl(target, fromPlaylist)) {
     return jsonError("Non-media static web assets cannot be proxied", 400);
   }
 
@@ -144,13 +166,21 @@ export async function handleHlsProxy(request) {
   const referer = normalizeTargetUrl(rawRef) || `${target.origin}/`;
   const customUa = (reqUrl.searchParams.get("ua") || "").trim();
   const userAgent = customUa || DEFAULT_UA;
+  const isAsCdn = /^as-cdn\d*\.[a-z0-9-]+$/i.test(target.hostname);
+  const ravokOrigin = rawRef && /ravok/i.test(rawRef) ? new URL(referer).origin : "https://ravok.buzz";
 
-  const headers = {
-    "User-Agent": userAgent,
-    Accept: "*/*",
-    Referer: referer,
-    Origin: new URL(referer).origin,
-  };
+  const headers = isAsCdn
+    ? {
+        "User-Agent": userAgent,
+        Accept: "*/*",
+        Origin: ravokOrigin,
+      }
+    : {
+        "User-Agent": userAgent,
+        Accept: "*/*",
+        Referer: referer,
+        Origin: new URL(referer).origin,
+      };
   const range = request.headers.get("range");
   if (range) headers.Range = range;
 
@@ -170,10 +200,13 @@ export async function handleHlsProxy(request) {
       return jsonError(`Upstream CDN returned HTTP ${upstream.status}`, upstream.status >= 400 ? upstream.status : 502);
     }
 
+    const isObfuscatedSegment = isObfuscatedMediaCdnUrl(target) || (fromPlaylist && !target.pathname.toLowerCase().endsWith(".m3u8"));
     if (request.method === "HEAD") {
       const headType = target.pathname.toLowerCase().endsWith(".m3u8")
         ? "application/vnd.apple.mpegurl; charset=utf-8"
-        : upstream.headers.get("content-type") ?? "application/octet-stream";
+        : isObfuscatedSegment
+          ? "video/mp2t"
+          : upstream.headers.get("content-type") ?? "application/octet-stream";
       return new Response(null, {
         status: upstream.status,
         headers: corsHeaders({ "Content-Type": headType }),
@@ -196,7 +229,10 @@ export async function handleHlsProxy(request) {
       });
     }
 
-    const contentType = isTransportStream(buf)
+    const looksLikeTs = isTransportStream(buf)
+      || buf[0] === 0x47
+      || (isObfuscatedSegment && buf.length > 0 && !text.startsWith("<") && !text.startsWith("{"));
+    const contentType = looksLikeTs
       ? "video/mp2t"
       : /\.m4s(?:$|\?)/i.test(target.pathname)
         ? "video/iso.segment"

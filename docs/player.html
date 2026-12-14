@@ -845,10 +845,26 @@
     }
   }
 
+  function updateServerButtonStyles(num) {
+    const b1 = document.getElementById("btnServer1");
+    const b2 = document.getElementById("btnServer2");
+    if (b1) {
+      b1.style.borderColor = num === 1 ? "var(--accent)" : "";
+      b1.style.color = num === 1 ? "var(--accent)" : "";
+      b1.style.background = num === 1 ? "rgba(129,140,248,0.18)" : "";
+    }
+    if (b2) {
+      b2.style.borderColor = num === 2 ? "var(--accent)" : "";
+      b2.style.color = num === 2 ? "var(--accent)" : "";
+      b2.style.background = num === 2 ? "rgba(129,140,248,0.18)" : "";
+    }
+  }
+
   function switchToServer(num) {
     if (!autoPlayState) return;
     clearStallWatchdog();
     autoPlayState.activeServer = num;
+    updateServerButtonStyles(num);
     if (num === 1 && autoPlayState.server1?.stream) {
       const s = autoPlayState.server1.stream;
       const playUrl = s.proxiedUrl || toBrowserPlayableUrl(s.url, s.referer || "");
@@ -863,6 +879,8 @@
       const url = (code && s2.streamsByLanguage?.[code]) || s2.stream.proxiedUrl || s2.stream.url;
       playStream(url, "hls", `Server 2 (AnimeSalt • ${(code || "hin").toUpperCase()}) — Ep ${autoPlayState.ep}`, s2.subtitles || []);
       watchdogStatus.innerText = `Playing Server 2 (AnimeSalt • ${code || "hin"})`;
+    } else if (num === 2) {
+      watchdogStatus.innerText = autoPlayState.server2?.error || "Server 2 (AnimeSalt) unavailable for this episode";
     }
   }
 
@@ -903,6 +921,7 @@
       document.getElementById("serverSwitchBar").style.display = "flex";
 
       if (data.server1?.stream) {
+        updateServerButtonStyles(1);
         const s = data.server1.stream;
         const playUrl = s.proxiedUrl || toBrowserPlayableUrl(s.url, s.referer || "");
         playStream(playUrl, s.type || "hls", `Server 1 (${data.server1.provider}) — Ep ${ep} (${audio})`, data.server1.subtitles || []);
@@ -967,7 +986,11 @@
         if (currentHls) currentHls.destroy();
         currentHls = new Hls({
           enableWorker: true,
-          lowLatencyMode: true,
+          lowLatencyMode: false,
+          progressive: false,
+          xhrSetup: (xhr) => {
+            xhr.withCredentials = false;
+          },
         });
         currentHls.loadSource(url);
         currentHls.attachMedia(video);

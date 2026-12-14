@@ -153,7 +153,20 @@ function absoluteUrl(value, base = SITE) {
   }
 }
 
-function isBlockedWebAssetUrl(urlObj) {
+function isObfuscatedMediaCdnUrl(urlObj) {
+  const host = urlObj.hostname.toLowerCase();
+  const path = urlObj.pathname.toLowerCase();
+  return (
+    (/^as-cdn\d*\.[a-z0-9-]+$/i.test(host) && path.startsWith("/p/"))
+    || (host.includes("ravok") && path.includes("/hls/"))
+  );
+}
+
+function isBlockedWebAssetUrl(urlObj, fromPlaylist = false) {
+  if (isObfuscatedMediaCdnUrl(urlObj)) return false;
+  if (fromPlaylist) {
+    return /\.html?(?:$|\?)/i.test(urlObj.pathname);
+  }
   return BLOCKED_MEDIA_ASSET_RE.test(urlObj.pathname);
 }
 
@@ -887,6 +900,7 @@ async function resolveRavokSource(slug, preloadedPage = null) {
       audioTracks,
       frames,
       allowedOrigins: new Set([new URL(manifestUrl).origin]),
+      allowedResources: new Set(),
     };
     setBounded(sourceCache, slug, {
       data: dataResult,
@@ -908,10 +922,11 @@ function rewriteManifest(manifest, source, baseUrl, requestUrl, slug, audio, lan
     ?? source.audioTracks.find((track) => track.language === language || track.name === language);
   const rewriteResource = (uri, trackLang = language) => {
     const target = new URL(uri, baseUrl);
-    if (target.protocol !== "https:" || target.username || target.password || isBlockedWebAssetUrl(target)) {
+    if (target.protocol !== "https:" || target.username || target.password || isBlockedWebAssetUrl(target, true)) {
       throw new Error("AnimeSalt returned an invalid media URL");
     }
     source.allowedOrigins.add(target.origin);
+    source.allowedResources?.add(target.href);
     return streamUrl(requestUrl, slug, audio, trackLang, target.href);
   };
 
@@ -1024,23 +1039,31 @@ async function handleStream(request, rawSlug, rawAudio) {
     }
 
     let upstreamUrl = source.manifestUrl;
+    let targetObj = new URL(upstreamUrl);
     if (resourceParam) {
       let target;
       try { target = new URL(Buffer.from(resourceParam, "base64url").toString("utf8")); }
       catch { return json({ success: false, error: "Invalid media URL" }, 400); }
+      const isAllowedFromManifest = Boolean(source.allowedResources?.has(target.href));
       if (
         target.protocol !== "https:"
-        || !source.allowedOrigins.has(target.origin)
+        || (!source.allowedOrigins.has(target.origin) && !isObfuscatedMediaCdnUrl(target) && !isAllowedFromManifest)
         || target.username
         || target.password
-        || isBlockedWebAssetUrl(target)
+        || isBlockedWebAssetUrl(target, isAllowedFromManifest)
       ) {
         return json({ success: false, error: "Invalid or non-media resource URL" }, 400);
       }
       upstreamUrl = target.href;
+      targetObj = target;
     }
 
-    const headers = { "User-Agent": UA, Accept: "*/*", Referer: source.embedUrl };
+    const isAsCdn = /^as-cdn\d*\.[a-z0-9-]+$/i.test(targetObj.hostname);
+    let embedOrigin = "https://ravok.buzz";
+    try { embedOrigin = new URL(source.embedUrl).origin; } catch {}
+    const headers = isAsCdn
+      ? { "User-Agent": UA, Accept: "*/*", Origin: embedOrigin }
+      : { "User-Agent": UA, Accept: "*/*", Referer: source.embedUrl };
     const range = request.headers.get("range");
     if (range) headers.Range = range;
     const upstream = await fetchWithRetry(upstreamUrl, {
@@ -1051,10 +1074,13 @@ async function handleStream(request, rawSlug, rawAudio) {
       return json({ success: false, error: `AnimeSalt media request failed (HTTP ${upstream.status})` }, upstream.status >= 400 ? upstream.status : 502);
     }
 
+    const isObfuscatedSegment = isObfuscatedMediaCdnUrl(targetObj);
     if (request.method === "HEAD") {
       const headType = upstreamUrl.toLowerCase().includes(".m3u8")
         ? "application/vnd.apple.mpegurl; charset=utf-8"
-        : upstream.headers.get("content-type") ?? "application/octet-stream";
+        : isObfuscatedSegment
+          ? "video/mp2t"
+          : upstream.headers.get("content-type") ?? "application/octet-stream";
       return mediaResponse(null, upstream.status, { "Content-Type": headType });
     }
 
@@ -1067,8 +1093,11 @@ async function handleStream(request, rawSlug, rawAudio) {
     }
 
     const upstreamType = upstream.headers.get("content-type");
+    const looksLikeTs = isTransportStream(raw)
+      || raw[0] === 0x47
+      || (isObfuscatedSegment && raw.length > 0 && !text.startsWith("<") && !text.startsWith("{"));
     const responseHeaders = {
-      "Content-Type": isTransportStream(raw)
+      "Content-Type": looksLikeTs
         ? "video/mp2t"
         : /\.aac(?:$|\?)/i.test(upstreamUrl)
           ? "audio/aac"
