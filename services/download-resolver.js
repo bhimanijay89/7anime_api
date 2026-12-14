@@ -4,7 +4,6 @@ import { getAsync, setAsync, isFresh } from "../core/smartcache.js";
 import { wreqFetch } from "../core/wreq.js";
 import { findVideoExtractor } from "../extractors/index.js";
 import anihqHandler from "../providers/anihq.js";
-import reanimeHandler from "../providers/reanime.js";
 import anikotoHandler from "../providers/anikoto.js";
 import pahenimeHandler from "../providers/pahenime.js";
 import anipmHandler from "../providers/anipm.js";
@@ -16,15 +15,22 @@ const DEFAULT_UA =
 export const ACTIVE_PROVIDERS = [
   "anipm",
   "anihq",
-  "reanime",
   "anikoto",
   "pahenime",
   "animesalt",
 ];
 
+const PROVIDER_ALIASES = {
+  paheanime: "pahenime",
+};
+
+function normalizeProviderName(name) {
+  const lower = String(name || "").trim().toLowerCase();
+  return PROVIDER_ALIASES[lower] ?? lower;
+}
+
 const PROVIDER_HANDLERS = {
   anihq: anihqHandler,
-  reanime: reanimeHandler,
   anikoto: anikotoHandler,
   pahenime: pahenimeHandler,
   anipm: anipmHandler,
@@ -87,9 +93,10 @@ function inferQualityFromLabel(label, fallback = "auto") {
 export function parseDownloadParams(url, routeProvider = null) {
   const params = url.searchParams;
   const rawEpisodeId = (params.get("episodeId") || params.get("epId") || "").trim();
-  const rawProvider = (routeProvider || params.get("provider") || "").trim().toLowerCase();
+  const rawProvider = normalizeProviderName(routeProvider || params.get("provider") || "");
   const rawCategory = (params.get("category") || params.get("audio") || "").trim().toLowerCase();
   const rawServer = (params.get("server") || "").trim();
+  const rawLang = (params.get("lang") || "").trim();
   const rawAnilistId = (params.get("anilistId") || params.get("id") || "").trim();
   const rawEp = (params.get("episode") || params.get("ep") || "").trim();
 
@@ -110,26 +117,31 @@ export function parseDownloadParams(url, routeProvider = null) {
   let episodeToken = rawEp;
 
   if (rawEpisodeId) {
-    const provGroup = ACTIVE_PROVIDERS.join("|");
+    const provGroup = [...ACTIVE_PROVIDERS, ...Object.keys(PROVIDER_ALIASES)].join("|");
     let m = rawEpisodeId.match(/^\/?watch\/([a-z0-9_-]+)\/(\d+)\/(sub|dub)\/([a-z0-9._-]+)\/?$/i);
     if (m) {
-      parsedProvider = m[1].toLowerCase();
+      parsedProvider = normalizeProviderName(m[1]);
       anilistId = Number(m[2]);
       parsedCategory = m[3].toLowerCase();
       const rawTail = m[4];
-      const prefix = `${parsedProvider}-`;
-      episodeToken = rawTail.toLowerCase().startsWith(prefix) ? rawTail.slice(prefix.length) : rawTail;
+      const prefix = `${m[1].toLowerCase()}-`;
+      const canonicalPrefix = `${parsedProvider}-`;
+      episodeToken = rawTail.toLowerCase().startsWith(prefix)
+        ? rawTail.slice(prefix.length)
+        : rawTail.toLowerCase().startsWith(canonicalPrefix)
+          ? rawTail.slice(canonicalPrefix.length)
+          : rawTail;
     } else if ((m = rawEpisodeId.match(new RegExp(`^\\/?(\\d+)\\/(sub|dub)\\/(?:(${provGroup})-)?([a-z0-9._-]+)\\/?$`, "i")))) {
       anilistId = Number(m[1]);
       parsedCategory = m[2].toLowerCase();
-      if (m[3]) parsedProvider = m[3].toLowerCase();
+      if (m[3]) parsedProvider = normalizeProviderName(m[3]);
       episodeToken = m[4];
     } else if ((m = rawEpisodeId.match(/^(\d+):(?:(sub|dub):)?([a-z0-9._-]+)$/i))) {
       anilistId = Number(m[1]);
       if (m[2]) parsedCategory = m[2].toLowerCase();
       episodeToken = m[3];
     } else if ((m = rawEpisodeId.match(new RegExp(`^(${provGroup})-([a-z0-9._-]+)$`, "i")))) {
-      parsedProvider = m[1].toLowerCase();
+      parsedProvider = normalizeProviderName(m[1]);
       episodeToken = m[2];
     } else if (/^[a-z0-9._-]+$/i.test(rawEpisodeId)) {
       episodeToken = rawEpisodeId;
@@ -138,7 +150,7 @@ export function parseDownloadParams(url, routeProvider = null) {
     }
   }
 
-  if (routeProvider && parsedProvider && routeProvider.toLowerCase() !== parsedProvider) {
+  if (routeProvider && parsedProvider && normalizeProviderName(routeProvider) !== parsedProvider) {
     throw Object.assign(
       new Error(`episodeId belongs to provider '${parsedProvider}', not '${routeProvider}'`),
       { status: 400 }
@@ -170,15 +182,15 @@ export function parseDownloadParams(url, routeProvider = null) {
     category,
     episodeToken,
     server: rawServer,
+    lang: rawLang,
     episodeId: rawEpisodeId || (provider ? `watch/${provider}/${anilistId}/${category}/${provider}-${episodeToken}` : `${anilistId}:${category}:${episodeToken}`),
   };
 }
 
-function buildProviderWatchRequest(origin, provider, anilistId, category, episodeToken) {
-  const path = provider === "reanime"
-    ? `/watch/${anilistId}/${category}/${episodeToken}`
-    : `/watch/${provider}/${anilistId}/${category}/${provider}-${episodeToken}`;
+function buildProviderWatchRequest(origin, provider, anilistId, category, episodeToken, lang = "") {
+  const path = `/watch/${provider}/${anilistId}/${category}/${provider}-${episodeToken}`;
   const reqUrl = new URL(path, origin);
+  if (lang && provider === "animesalt") reqUrl.searchParams.set("lang", lang);
   return new Request(reqUrl.toString(), { method: "GET" });
 }
 
@@ -200,12 +212,9 @@ async function resolveAnimesaltToken(anilistId, episodeToken) {
 async function fetchManifestText(targetUrl, origin, headers = {}, provider = "") {
   const parsed = new URL(targetUrl, origin);
 
-  if (parsed.origin === origin && parsed.pathname.startsWith("/reanime/manifest")) {
-    const internalReq = new Request(
-      new URL(`/manifest${parsed.search}`, origin).toString(),
-      { method: "GET" }
-    );
-    const res = await withTimeout(() => reanimeHandler.fetch(internalReq), MASTER_FETCH_TIMEOUT_MS, "Reanime manifest");
+  if (parsed.origin === origin && /^\/stream\/pahenime\/?$/i.test(parsed.pathname)) {
+    const internalReq = new Request(parsed.toString(), { method: "GET" });
+    const res = await withTimeout(() => pahenimeHandler.fetch(internalReq), MASTER_FETCH_TIMEOUT_MS, "Pahenime manifest");
     if (!res.ok) return null;
     return res.text();
   }
@@ -279,7 +288,7 @@ function parseHlsMasterVariants(manifestText, masterUrl) {
   return variants;
 }
 
-async function resolveProviderDownloads(provider, anilistId, category, episodeToken, origin, serverFilter = "", animeTitle = "Anime") {
+async function resolveProviderDownloads(provider, anilistId, category, episodeToken, origin, serverFilter = "", animeTitle = "Anime", lang = "") {
   const handler = PROVIDER_HANDLERS[provider];
   if (!handler) throw Object.assign(new Error(`Unknown provider: ${provider}`), { status: 400 });
 
@@ -295,7 +304,7 @@ async function resolveProviderDownloads(provider, anilistId, category, episodeTo
     if (xMatch) token = xMatch[2];
   }
 
-  const req = buildProviderWatchRequest(origin, provider, anilistId, category, token);
+  const req = buildProviderWatchRequest(origin, provider, anilistId, category, token, lang);
   const res = await withTimeout(
     () => handler.fetch(req),
     PROVIDER_FETCH_TIMEOUT_MS,
@@ -476,9 +485,9 @@ export async function resolveEpisodeDownloads(request, routeProvider = null) {
   const url = new URL(request.url);
   const origin = url.origin;
   const parsed = parseDownloadParams(url, routeProvider);
-  const { anilistId, provider, category, episodeToken, server } = parsed;
+  const { anilistId, provider, category, episodeToken, server, lang } = parsed;
 
-  const cacheKey = `dl:v1:${provider || "unified"}:${anilistId}:${category}:${episodeToken}:${server.toLowerCase() || "all"}`;
+  const cacheKey = `dl:v1:${provider || "unified"}:${anilistId}:${category}:${episodeToken}:${server.toLowerCase() || "all"}:${lang.toLowerCase() || "default"}`;
   const cached = await getAsync(cacheKey);
   if (cached && isFresh(cached)) return cached.data;
 
@@ -492,13 +501,14 @@ export async function resolveEpisodeDownloads(request, routeProvider = null) {
     if (routeProvider) {
       // Provider-scoped endpoint: only resolve from the requested provider
       result = await resolveProviderDownloads(
-        routeProvider.toLowerCase(),
+        normalizeProviderName(routeProvider),
         anilistId,
         category,
         episodeToken,
         origin,
         server,
-        animeTitle
+        animeTitle,
+        lang
       );
     } else {
       // Unified /api/download endpoint: try preferred provider first, then parallel fallback across active providers
@@ -511,7 +521,8 @@ export async function resolveEpisodeDownloads(request, routeProvider = null) {
             episodeToken,
             origin,
             server,
-            animeTitle
+            animeTitle,
+            lang
           );
         } catch (err) {
           lastError = err;
@@ -522,7 +533,7 @@ export async function resolveEpisodeDownloads(request, routeProvider = null) {
         const remaining = ACTIVE_PROVIDERS.filter((p) => p !== provider);
         const settled = await Promise.allSettled(
           remaining.map((p) =>
-            resolveProviderDownloads(p, anilistId, category, episodeToken, origin, server, animeTitle)
+            resolveProviderDownloads(p, anilistId, category, episodeToken, origin, server, animeTitle, lang)
           )
         );
         for (const entry of settled) {

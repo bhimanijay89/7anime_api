@@ -44,7 +44,6 @@ async function main() {
   const providersToAudit = [
     "anipm",
     "anikoto",
-    "reanime",
     "anihq",
     "pahenime",
     "animesalt"

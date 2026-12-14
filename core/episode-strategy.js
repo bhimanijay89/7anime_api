@@ -4,7 +4,6 @@ import {
 } from "./smartcache.js";
 import { withTimeout } from "./http.js";
 import { getEpisodes as anihqEpisodes } from "../providers/anihq.js";
-import { getEpisodes as reanimeEpisodes } from "../providers/reanime.js";
 import { getEpisodes as anikotoEpisodes } from "../providers/anikoto.js";
 import { getEpisodes as pahenimeEpisodes } from "../providers/pahenime.js";
 import { getEpisodes as anipmEpisodes } from "../providers/anipm.js";
@@ -76,9 +75,9 @@ async function safe(label, fn) {
 
 const PROVIDER_ALIASES = {
   anihq: "anihq",
-  reanime:  "reanime",
-  anikoto:  "anikoto",
+  anikoto: "anikoto",
   pahenime: "pahenime",
+  paheanime: "pahenime",
   anipm: "anipm",
   animesalt: "animesalt",
 };
@@ -97,7 +96,6 @@ export function resolveProviders(rawNames) {
 function providerFns(anilistId, status, ctx) {
   return {
     anihq: () => withCache(`epv:match4:anihq:${anilistId}`, status, () => anihqEpisodes(anilistId, ctx)),
-    reanime:  () => withCache(`epv:match4:reanime:${anilistId}`, status, () => reanimeEpisodes(anilistId, ctx)),
     anikoto:  () => withCache(`epv:match4:anikoto:${anilistId}`, status, () => anikotoEpisodes(anilistId, ctx)),
     pahenime: () => withCache(`epv:match4:pahenime:${anilistId}`, status, () => pahenimeEpisodes(anilistId, ctx)),
     anipm: () => withCache(`epv:match3:anipm:${anilistId}`, status, () => anipmEpisodes(anilistId, ctx)),
@@ -133,7 +131,6 @@ export async function buildEpisodesWithCache(anilistId, media, anizip) {
 
   const entries = [
     ["anihq",     () => withCache(`epv:match4:anihq:${anilistId}`,     status, () => anihqEpisodes(anilistId, ctx))],
-    ["reanime",   () => withCache(`epv:match4:reanime:${anilistId}`,   status, () => reanimeEpisodes(anilistId, ctx))],
     ["anikoto",   () => withCache(`epv:match4:anikoto:${anilistId}`,   status, () => anikotoEpisodes(anilistId, ctx))],
     ["pahenime",  () => withCache(`epv:match4:pahenime:${anilistId}`,  status, () => pahenimeEpisodes(anilistId, ctx))],
     ["anipm",     () => withCache(`epv:match3:anipm:${anilistId}`,     status, () => anipmEpisodes(anilistId, ctx))],

@@ -17,7 +17,6 @@ if (!fs.existsSync(DOWNLOAD_TEMP_DIR)) {
 export const PROVIDER_PRIORITY = [
   "anipm",
   "anihq",
-  "reanime",
   "anikoto",
   "pahenime",
   "animesalt",

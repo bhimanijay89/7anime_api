@@ -6,31 +6,32 @@
 
 **Anime streaming & download aggregator API — one endpoint, all your sources.**
 
+[![GitHub stars](https://img.shields.io/github/stars/bhimanijay89/7anime_api?style=flat-square&color=yellow)](https://github.com/bhimanijay89/7anime_api/stargazers)
+
 </div>
 
 ---
 
 ## What is this?
 
-A single API that aggregates anime episode lists, streaming links, and downloadable video variants from multiple providers. Give it an AniList ID, get back everything — episodes, sources, stream URLs, and direct download qualities — all in one place.
+**7Anime API** is a unified anime streaming and download aggregator API. Give it an AniList ID and get back mapped cross-platform IDs, episode lists, multi-language HLS stream URLs, and direct downloadable video variants — all in one place.
 
 ## Notice!
-***This API intentionally uses AniList as its catalog and identity layer. When AniList is unavailable, the API may be partially unavailable or unstable as well. If you do not want an AniList-backed catalog, this simply is not the API for your use case!.***
+***This API intentionally uses AniList as its catalog and identity layer. When AniList is unavailable, the API may be partially unavailable or unstable as well. If you do not want an AniList-backed catalog, this simply is not the API for your use case.***
 
 ---
 
 ## Providers
 
-Six active providers are wired into the API. Coverage and stream availability vary by title and upstream site conditions.
+Five active providers are wired into **7Anime API**. Coverage and stream availability vary by title and upstream site conditions.
 
 | Provider | API Route Name | Highlights |
 |---|---|---|
 | **AniHQ** | `anihq` | Sub/dub catalogs; title and installment matching |
-| **Reanime** | `reanime` | Broad catalog; FlixCloud manifest proxy support |
 | **AniKoto** | `anikoto` | Broad catalog; MegaPlay HLS + direct download links |
-| **Pahenime** | `pahenime` | AniList-ID-verified catalog; decoded HLS and player embed |
-| **Ani.pm** | `anipm` | Soft-sub and hard-sub variants |
-| **AnimeSalt** | `animesalt` | Season-aware matching; Ravok HLS and language-specific server embeds |
+| **PaheAnime** | `pahenime` *(alias: `paheanime`)* | AniList-ID-verified catalog; unwrapped `/stream/pahenime` HLS proxy and player embed |
+| **Ani.pm** | `anipm` | Soft-sub and hard-sub Settlar HLS variants |
+| **AnimeSalt** | `animesalt` | Season-aware matching; multi-language Ravok HLS (`hin`, `jpn`, `eng`, `tam`, `tel`) with `hls.js` track switching |
 
 ### Embed Extractors
 
@@ -47,107 +48,323 @@ Six active providers are wired into the API. Coverage and stream availability va
 
 ---
 
-## Routes
+## Production Endpoints
+
+### 1. Health & Provider Discovery
+
+```
+GET /api-info
+GET /
+```
+*(In `server.js`, `GET /` serves the landing UI and `GET /api-info` returns the JSON discovery payload; on serverless/worker deployments `GET /` returns the discovery JSON.)*
+
+```bash
+curl "http://localhost:4000/api-info"
+```
+
+```json
+{
+  "name": "7Anime API 2.3",
+  "cache": false,
+  "providers": ["anihq", "anikoto", "pahenime", "anipm", "animesalt"],
+  "routes": [
+    "/map/:anilistId",
+    "/episodes/:anilistId",
+    "/episodes/:provider[/:provider...]/:anilistId?map=true|false",
+    "/api/animesalt/languages/:episodeId",
+    "/api/:provider/download?episodeId=...&server=...&category=sub|dub",
+    "/api/download?episodeId=...&provider=...&category=sub|dub",
+    "/watch/anihq/:id/sub|dub/anihq-:ep",
+    "/watch/anikoto/:id/sub|dub/anikoto-:ep",
+    "/watch/pahenime/:id/sub|dub/pahenime-:ep",
+    "/stream/pahenime",
+    "/watch/anipm/:id/sub|dub/anipm-:ep",
+    "/watch/animesalt/:id/sub|dub/animesalt-:ep",
+    "/stream/animesalt/:episodeSlug/sub|dub?lang=hin|jpn|eng|tam|tel"
+  ]
+}
+```
+
+---
+
+### 2. Cross-Platform ID Mapping
 
 ```
 GET /map/:anilistId
 ```
-Returns cross-platform ID mappings — MAL, TVDB, TMDB, Kitsu, AniDB, and more.
+Returns cross-platform ID mappings — MAL, TVDB, TMDB, Kitsu, AniDB, synonyms, and franchise relations.
 
+```bash
+curl "http://localhost:4000/map/151807"
 ```
-GET /episodes/:anilistId
-GET /episodes/:provider[/:provider...]/:anilistId
-```
-Returns episode lists in a single response with smart background refresh and in-flight deduplication. Pass one or more provider names in the path to filter results — e.g. `/episodes/animesalt/anihq/16498` returns only those two. Omit providers to get all of them.
 
+```json
+{
+  "mappings": {
+    "id": 151807,
+    "title": "Solo Leveling",
+    "malId": 52299,
+    "aniId": 151807,
+    "kitsuId": 46231,
+    "thetvdbId": 389597,
+    "episodes": 12
+  }
+}
 ```
-GET /watch/:provider/:anilistId/sub|dub/:provider-:ep
-```
-Returns stream URLs for a specific episode from a specific provider.
-
-```
-GET /stream/reanime/:id/sub|dub/:ep
-GET /reanime/manifest?url=...&key=...
-GET /stream/animesalt/:episodeSlug/sub|dub
-```
-Direct stream / manifest proxy routes for Reanime and AnimeSalt.
 
 ---
 
-## Episode `/download` Endpoint
+### 3. Anime Info & Episodes
 
-Resolve direct downloadable video links and quality variants (`1080p`, `720p`, `480p`, `360p`, `sub`/`dub`) with required headers and suggested MP4 filenames (`{AnimeTitle}-EP{Number}-{Quality}.mp4`).
+```
+GET /episodes/:anilistId
+GET /episodes/:provider[/:provider...]/:anilistId?map=true|false
+```
+Returns aggregated episode lists across all active providers (or filtered to specific providers) with smart background refresh, in-flight request coalescing, and `4-day` (`345,600s`) caching for static metadata.
 
-### Provider-scoped Download
-```
-GET /api/:provider/download?episodeId=...&server=...&category=sub|dub
+```bash
+# All active providers
+curl "http://localhost:4000/episodes/151807"
+
+# Filtered providers without ID map lookup
+curl "http://localhost:4000/episodes/animesalt/pahenime/151807?map=false"
 ```
 
-### Unified Fallback Download
+```json
+{
+  "page": 1,
+  "type": "filtered",
+  "animesalt": {
+    "meta": {
+      "id": "solo-leveling",
+      "title": "Solo Leveling",
+      "source": "animesalt",
+      "numbering": "aniList-installment",
+      "availableLanguages": [
+        { "name": "Japanese", "code": "jpn" },
+        { "name": "English", "code": "eng" },
+        { "name": "Telugu", "code": "tel" },
+        { "name": "Tamil", "code": "tam" },
+        { "name": "Hindi", "code": "hin" }
+      ]
+    },
+    "episodes": {
+      "sub": [
+        {
+          "id": "watch/animesalt/151807/sub/animesalt-solo-leveling-1x1",
+          "sourceNumber": "1x1",
+          "audio": "sub",
+          "number": 1,
+          "title": "I'm Used to It",
+          "duration": 1440,
+          "filler": false
+        }
+      ],
+      "dub": [
+        {
+          "id": "watch/animesalt/151807/dub/animesalt-solo-leveling-1x1",
+          "sourceNumber": "1x1",
+          "audio": "dub",
+          "number": 1,
+          "title": "I'm Used to It",
+          "duration": 1440,
+          "filler": false
+        }
+      ]
+    }
+  }
+}
 ```
-GET /api/download?episodeId=...&provider=...&category=sub|dub
+
+---
+
+### 4. Watch & Multi-Language HLS Streams
+
+```
+GET /watch/:provider/:anilistId/:category/:provider-:ep
+```
+
+#### AnimeSalt Multi-Language Support (`hls.js` Audio Tracks + `?lang=`)
+
+For `AnimeSalt`, `GET /watch/animesalt/:anilistId/:category/animesalt-:slug` exposes `availableLanguages`, `defaultLanguage`, and `streamsByLanguage` at **both** the top level and on the primary `type: "hls"` stream object. Optional `?lang=hin|jpn|eng|tam|tel` selects the initial audio track.
+
+```bash
+curl "http://localhost:4000/watch/animesalt/151807/sub/animesalt-solo-leveling-1x1"
+```
+
+```json
+{
+  "anilistId": 151807,
+  "episode": 1,
+  "providerEpisode": 1,
+  "audio": "sub",
+  "defaultLanguage": { "name": "Japanese", "code": "jpn" },
+  "availableLanguages": [
+    { "name": "Japanese", "code": "jpn" },
+    { "name": "English", "code": "eng" },
+    { "name": "Telugu", "code": "tel" },
+    { "name": "Tamil", "code": "tam" },
+    { "name": "Hindi", "code": "hin" }
+  ],
+  "streamsByLanguage": {
+    "jpn": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=jpn",
+    "eng": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=eng",
+    "tel": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=tel",
+    "tam": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=tam",
+    "hin": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin"
+  },
+  "streams": [
+    {
+      "url": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=jpn",
+      "type": "hls",
+      "server": "Ravok",
+      "referer": "http://localhost:4000/",
+      "priority": 5,
+      "isActive": true,
+      "language": "Japanese",
+      "languageCode": "jpn",
+      "defaultLanguage": { "name": "Japanese", "code": "jpn" },
+      "availableLanguages": [
+        { "name": "Japanese", "code": "jpn" },
+        { "name": "English", "code": "eng" },
+        { "name": "Telugu", "code": "tel" },
+        { "name": "Tamil", "code": "tam" },
+        { "name": "Hindi", "code": "hin" }
+      ],
+      "streamsByLanguage": {
+        "jpn": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=jpn",
+        "eng": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=eng",
+        "tel": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=tel",
+        "tam": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=tam",
+        "hin": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin"
+      }
+    }
+  ]
+}
+```
+
+#### Language-Aware AnimeSalt HLS Stream (`hls.js` compatible)
+
+```
+GET /stream/animesalt/:episodeSlug/:category?lang=hin|jpn|eng|tam|tel
+```
+Returns a CORS-enabled `application/vnd.apple.mpegurl` master playlist with all `#EXT-X-MEDIA:TYPE=AUDIO` renditions (`AUTOSELECT=YES`) and `DEFAULT=YES` set on the requested `?lang=` track so `hls.js` (`hls.audioTracks` / `hls.audioTrack = index`) can switch languages seamlessly and direct `?lang=` playback starts immediately in the requested language.
+
+```bash
+curl "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin"
+```
+
+#### AnimeSalt Language Discovery Endpoint
+
+```
+GET /api/animesalt/languages/:episodeId
+GET /api/animesalt/languages?episodeId=...&category=sub|dub
+```
+
+```bash
+curl "http://localhost:4000/api/animesalt/languages/animesalt-solo-leveling-1x1"
+```
+
+```json
+{
+  "success": true,
+  "data": {
+    "episodeId": "animesalt-solo-leveling-1x1",
+    "slug": "solo-leveling-1x1",
+    "defaultLanguage": { "name": "Japanese", "code": "jpn" },
+    "availableLanguages": [
+      { "name": "Japanese", "code": "jpn" },
+      { "name": "English", "code": "eng" },
+      { "name": "Telugu", "code": "tel" },
+      { "name": "Tamil", "code": "tam" },
+      { "name": "Hindi", "code": "hin" }
+    ],
+    "streamsByLanguage": {
+      "jpn": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=jpn",
+      "eng": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=eng",
+      "tel": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=tel",
+      "tam": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=tam",
+      "hin": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin"
+    }
+  }
+}
+```
+
+#### PaheAnime Unwrapped HLS Proxy
+
+```
+GET /stream/pahenime?episode=...&quality=...&audioIndex=...&serverIndex=...
+```
+Automatically strips PaheAnime image headers from upstream playlists and fMP4 segments so any standard HLS player can play PaheAnime streams directly.
+
+---
+
+### 5. Episode `/download` Endpoints
+
+Resolve direct downloadable video links and quality variants (`1080p`, `720p`, `480p`, `360p`, `sub`/`dub`) with required upstream headers and suggested MP4 filenames (`{AnimeTitle}-EP{Number}-{Quality}.mp4`).
+
+```
+GET /api/:provider/download?episodeId=...&server=...&category=sub|dub&lang=...
+GET /api/download?episodeId=...&provider=...&category=sub|dub&lang=...
 ```
 
 #### Query Parameters
 
 | Parameter | Required | Description |
 |---|---|---|
-| `episodeId` | Yes | Episode ID from `/episodes` (e.g. `watch/animesalt/16498/sub/animesalt-attack-on-titan-1x1`) or episode number when paired with `anilistId`. |
-| `provider` | No | Preferred provider (`anihq`, `reanime`, `anikoto`, `pahenime`, `anipm`, `animesalt`) on `/api/download`. |
+| `episodeId` | Yes | Episode ID from `/episodes` (e.g. `watch/animesalt/151807/sub/animesalt-solo-leveling-1x1`) or episode number when paired with `anilistId`. |
+| `provider` | No | Preferred provider (`anihq`, `anikoto`, `pahenime`, `anipm`, `animesalt`) on `/api/download`. |
 | `category` | No | Audio preference: `sub` or `dub` (defaults to category in `episodeId` or `sub`). |
-| `server` | No | Optional server filter (e.g. `Ravok`, `HD-1`). |
-| `anilistId` | No | AniList ID when passing a short numeric/slug `episodeId` (e.g. `?anilistId=16498&episodeId=1`). |
-
-#### `curl` Examples
+| `server` | No | Optional server filter (e.g. `Ravok`, `Ani.pm`). |
+| `lang` | No | Optional language code for `AnimeSalt` (e.g. `hin`, `jpn`, `eng`, `tam`, `tel`). |
+| `anilistId` | No | AniList ID when passing a short numeric/slug `episodeId` (e.g. `?anilistId=151807&episodeId=1`). |
 
 ```bash
-# Provider-scoped download (AnimeSalt)
-curl "http://localhost:4000/api/animesalt/download?episodeId=watch/animesalt/16498/sub/animesalt-attack-on-titan-1x1&category=sub"
+# Provider-scoped download (AnimeSalt Hindi track)
+curl "http://localhost:4000/api/animesalt/download?episodeId=watch/animesalt/151807/sub/animesalt-solo-leveling-1x1&category=sub&lang=hin"
 
-# Unified fallback download (with preferred provider)
-curl "http://localhost:4000/api/download?episodeId=1&anilistId=16498&provider=anihq&category=sub"
+# Unified fallback download across active providers
+curl "http://localhost:4000/api/download?episodeId=1&anilistId=151807&provider=pahenime&category=sub"
 ```
-
-#### Example JSON Response
 
 ```json
 {
   "success": true,
   "data": {
-    "anilistId": 16498,
+    "anilistId": 151807,
     "episode": 1,
-    "episodeId": "watch/animesalt/16498/sub/animesalt-attack-on-titan-1x1",
+    "episodeId": "watch/animesalt/151807/sub/animesalt-solo-leveling-1x1",
     "provider": "animesalt",
     "category": "sub",
-    "title": "Attack on Titan",
+    "title": "Solo Leveling",
     "downloads": [
       {
         "quality": "1080p",
-        "url": "http://localhost:4000/stream/animesalt/attack-on-titan-1x1/sub?lang=jpn&resource=...",
+        "url": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin&resource=...",
         "isM3U8": true,
         "server": "Ravok",
         "category": "sub",
-        "language": "Japanese",
-        "bandwidth": 4200000,
+        "language": "Hindi",
+        "bandwidth": 4096000,
         "headers": {
           "User-Agent": "Mozilla/5.0 ...",
           "Referer": "http://localhost:4000/"
         },
-        "filename": "Attack_on_Titan-EP1-1080p.mp4"
+        "filename": "Solo_Leveling-EP1-1080p.mp4"
       },
       {
         "quality": "720p",
-        "url": "http://localhost:4000/stream/animesalt/attack-on-titan-1x1/sub?lang=jpn&resource=...",
+        "url": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin&resource=...",
         "isM3U8": true,
         "server": "Ravok",
         "category": "sub",
-        "language": "Japanese",
-        "bandwidth": 2100000,
+        "language": "Hindi",
+        "bandwidth": 2048000,
         "headers": {
           "User-Agent": "Mozilla/5.0 ...",
           "Referer": "http://localhost:4000/"
         },
-        "filename": "Attack_on_Titan-EP1-720p.mp4"
+        "filename": "Solo_Leveling-EP1-720p.mp4"
       }
     ],
     "subtitles": []
@@ -155,27 +372,13 @@ curl "http://localhost:4000/api/download?episodeId=1&anilistId=16498&provider=an
 }
 ```
 
-#### Local MP4 Muxing Endpoint (`server.js`)
+#### Local FFmpeg MP4 Muxing (`server.js`)
 
 ```
 GET /download/:anilistId/:episode/:audio
 GET /download?anilistId=...&episode=...&audio=sub|dub&provider=...
 ```
 Remuxes streams and soft subtitles into a single playable `.mp4` file using FFmpeg on self-hosted Node.js instances.
-
----
-
-<a id="reanime-flixcloud-playback"></a>
-## ReAnime / FlixCloud playback notes
-
-<details>
-<summary>Click to see playback/decryption guide</summary>
-
-ReAnime uses FlixCloud for some streams. The returned `url` can be a signed HLS master URL, but FlixCloud may return the manifest as a Base64 + XOR payload instead of plaintext `#EXTM3U`.
-
-The API also exposes `/reanime/manifest?url=...&key=...` to automatically decode and rewrite FlixCloud playlists, or you can use `playlist_key` / `key` directly in your own proxy/player.
-
-</details>
 
 ---
 
@@ -217,3 +420,12 @@ Copy `.env.example` to `.env` and fill in the values.
 ## Deploying on Vercel
 
 > ⚠️ **Not recommended.** Vercel runs on shared datacenter IPs that are widely blocked by anime streaming sites. Use a self-hosted VPS, Railway, or Render for reliable scraping.
+
+---
+
+## Contributing
+
+Repo: [https://github.com/bhimanijay89/7anime_api](https://github.com/bhimanijay89/7anime_api)
+
+- ⭐ **Star the repo** if **7Anime API** helps your project
+- 🛠️ **Open a PR** if you want to add or fix a provider

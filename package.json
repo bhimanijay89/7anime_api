@@ -1,8 +1,13 @@
 {
-  "name": "all-api",
-  "version": "2.3.0",
+  "name": "7anime-api",
+  "version": "2.4.0",
   "type": "module",
   "main": "server.js",
+  "homepage": "https://github.com/bhimanijay89/7anime_api",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bhimanijay89/7anime_api.git"
+  },
   "scripts": {
     "start": "node server.js"
   },

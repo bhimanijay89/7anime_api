@@ -2,7 +2,6 @@ import { getMedia }                from "./core/anilist.js";
 import { mapAnimeIds }             from "./core/mapper.js";
 import { dedupeInflight, initHttpKeepAlive } from "./core/http.js";
 import anihqHandler                from "./providers/anihq.js";
-import reanimeHandler              from "./providers/reanime.js";
 import anikotoHandler              from "./providers/anikoto.js";
 import pahenimeHandler             from "./providers/pahenime.js";
 import anipmHandler                from "./providers/anipm.js";
@@ -23,12 +22,6 @@ function json(data, status = 200) {
       "Cache-Control": "public, max-age=300",
     },
   });
-}
-
-function rewriteRequest(request, newPath) {
-  const u = new URL(request.url);
-  u.pathname = newPath;
-  return new Request(u.toString(), { method: request.method, headers: request.headers });
 }
 
 const watchInflight = new Map();
@@ -80,7 +73,7 @@ export default {
         status: 204,
         headers: {
           "Access-Control-Allow-Origin":  "*",
-          "Access-Control-Allow-Methods": "GET, OPTIONS",
+          "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
           "Access-Control-Allow-Headers": "*",
         },
       });
@@ -142,6 +135,10 @@ export default {
       }
     }
 
+    if (/^\/api\/animesalt\/languages(?:\/.*)?$/i.test(path)) {
+      return animesaltHandler.fetch(request);
+    }
+
     m = path.match(/^\/api\/([a-z0-9_-]+)\/download\/?$/i);
     if (m) {
       try {
@@ -170,25 +167,6 @@ export default {
       );
     }
 
-    m = path.match(/^\/watch\/reanime\/(\d+)\/(sub|dub)\/reanime-(\d+)\/?$/);
-    if (m) {
-      const [, id, audio, ep] = m;
-      return cachedWatch(
-        `watch:reanime:${id}:${audio}:${ep}`,
-        () => reanimeHandler.fetch(rewriteRequest(request, `/watch/${id}/${audio}/${ep}`))
-      );
-    }
-
-    m = path.match(/^\/stream\/reanime\/(\d+)\/(sub|dub)\/(\d+)\/?$/);
-    if (m) {
-      const [, id, audio, ep] = m;
-      return reanimeHandler.fetch(rewriteRequest(request, `/stream/${id}/${audio}/${ep}`));
-    }
-
-    if (path === "/reanime/manifest") {
-      return reanimeHandler.fetch(rewriteRequest(request, "/manifest"));
-    }
-
     m = path.match(/^\/watch\/anikoto\/(\d+)\/(sub|dub)\/anikoto-(\d+)\/?$/);
     if (m) {
       const [, id, audio, ep] = m;
@@ -199,7 +177,7 @@ export default {
       );
     }
 
-    m = path.match(/^\/watch\/pahenime\/(\d+)\/(sub|dub)\/pahenime-(\d+(?:\.\d+)?)\/?$/);
+    m = path.match(/^\/watch\/(?:pahenime|paheanime)\/(\d+)\/(sub|dub)\/(?:pahenime|paheanime)-(\d+(?:\.\d+)?)\/?$/);
     if (m) {
       const [, id, audio, ep] = m;
       return cachedWatch(
@@ -207,6 +185,10 @@ export default {
         () => pahenimeHandler.fetch(request),
         SIGNED_STREAM_WATCH_TTL
       );
+    }
+
+    if (path === "/stream/pahenime" || path === "/stream/paheanime") {
+      return pahenimeHandler.fetch(request);
     }
 
     m = path.match(/^\/watch\/anipm\/(\d+)\/(sub|dub)\/anipm-(\d+)\/?$/);
@@ -222,8 +204,9 @@ export default {
     m = path.match(/^\/watch\/animesalt\/(\d+)\/(sub|dub)\/animesalt-([a-z0-9-]+)\/?$/i);
     if (m) {
       const [, id, audio, ep] = m;
+      const lang = (url.searchParams.get("lang") ?? "").trim().toLowerCase() || "default";
       return cachedWatch(
-        `watch:animesalt:${id}:${audio}:${ep}`,
+        `watch:animesalt:${id}:${audio}:${ep}:${lang}`,
         () => animesaltHandler.fetch(request),
         SIGNED_STREAM_WATCH_TTL
       );
@@ -233,14 +216,13 @@ export default {
       return animesaltHandler.fetch(request);
     }
 
-    if (path.startsWith("/watch/")) return json({ error: "Not found" }, 404);
+    if (path.startsWith("/watch/") || path.startsWith("/stream/")) return json({ error: "Not found" }, 404);
 
     return json({
       name: `7Anime API ${env?.API_VERSION ?? "unknown"}`,
       cache: _CACHE_ENABLED,
       providers: [
         "anihq",
-        "reanime",
         "anikoto",
         "pahenime",
         "anipm",
@@ -250,17 +232,16 @@ export default {
         "/map/:anilistId",
         "/episodes/:anilistId",
         "/episodes/:provider[/:provider...]/:anilistId?map=true|false",
+        "/api/animesalt/languages/:episodeId",
         "/api/:provider/download?episodeId=...&server=...&category=sub|dub",
         "/api/download?episodeId=...&provider=...&category=sub|dub",
         "/watch/anihq/:id/sub|dub/anihq-:ep",
-        "/watch/reanime/:id/sub|dub/reanime-:ep",
-        "/stream/reanime/:id/sub|dub/:ep",
-        "/reanime/manifest",
         "/watch/anikoto/:id/sub|dub/anikoto-:ep",
         "/watch/pahenime/:id/sub|dub/pahenime-:ep",
+        "/stream/pahenime",
         "/watch/anipm/:id/sub|dub/anipm-:ep",
         "/watch/animesalt/:id/sub|dub/animesalt-:ep",
-        "/stream/animesalt/:episodeSlug/sub|dub",
+        "/stream/animesalt/:episodeSlug/sub|dub?lang=hin|jpn|eng|tam|tel",
       ],
     });
   },

@@ -7,19 +7,32 @@ import {
   titleIdentityScore,
   titleMarkersConflict,
 } from "../core/new-provider-utils.js";
-import { del, get, isFresh, set, SHOW_IDENTITY_TTL } from "../core/smartcache.js";
+import { delAsync, getAsync, isFresh, setAsync, SHOW_IDENTITY_TTL } from "../core/smartcache.js";
+import { dedupeInflight } from "../core/http.js";
+import { wreqFetch } from "../core/wreq.js";
 
 const SITE = "https://pahenime.com";
-const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
+const sourceCache = new Map();
+const sourceInflight = new Map();
+const seriesMemCache = new Map();
+const seriesInflight = new Map();
+const SOURCE_TTL = 2 * 60_000;
+const SERIES_MEM_TTL = 24 * 60 * 60_000;
 
 async function fetchJson(url, referer = `${SITE}/`, init = {}) {
-  const response = await fetch(url, {
-    ...init,
+  const { headers: extraHeaders = {}, ...requestOptions } = init;
+  const response = await wreqFetch(url, {
+    session: "pahenime",
+    ...requestOptions,
     headers: {
-      "User-Agent": UA,
       Accept: "application/json",
       Referer: referer,
-      ...init.headers,
+      Origin: SITE,
+      "X-Requested-With": "XMLHttpRequest",
+      "Sec-Fetch-Dest": "empty",
+      "Sec-Fetch-Mode": "cors",
+      "Sec-Fetch-Site": "same-origin",
+      ...extraHeaders,
     },
   });
   const raw = await response.text();
@@ -58,9 +71,14 @@ function candidateTitles(item) {
 }
 
 async function search(query, page = 1) {
-  const endpoint = new URL("/api/search", SITE);
-  endpoint.search = new URLSearchParams({ q: query, page: String(page) });
-  const data = await fetchJson(endpoint.href);
+  const endpoint = new URL("/api/catalog/find", SITE);
+  const referer = new URL("/search", SITE);
+  referer.searchParams.set("q", query);
+  const data = await fetchJson(endpoint.href, referer.href, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ q: query, page }),
+  });
   return {
     results: Array.isArray(data?.data) ? data.data : [],
     totalPages: Math.max(1, Number(data?.pagination?.total_pages) || 1),
@@ -91,6 +109,8 @@ function normalizeEpisodeRows(rows) {
       number,
       title: String(row?.title ?? row?.name ?? `Episode ${number}`).trim(),
       isDualAudio: row?.is_dual_audio === true,
+      thumbnail: [row?.thumbnail, row?.thumbnail_url, row?.image, row?.image_url]
+        .find((value) => typeof value === "string" && value.trim()) ?? null,
       raw: row,
     };
     const existing = byNumber.get(number);
@@ -102,114 +122,149 @@ function normalizeEpisodeRows(rows) {
 async function findExactSeries(anilistId, media, anizip) {
   const id = Number(anilistId);
   const cacheKey = `np:pahenime:v1:${id}`;
-  const cached = get(cacheKey);
+  const mem = seriesMemCache.get(cacheKey);
+  if (mem && mem.expiresAt > Date.now() && mem.uuid) {
+    try {
+      const result = await fetchSeries(mem.uuid);
+      if (Number(result.series.anilist_id) === id) {
+        const episodes = normalizeEpisodeRows(result.episodes);
+        if (episodes.length) return { ...result, episodes, uuid: String(result.series.uuid ?? mem.uuid) };
+      }
+    } catch {}
+    seriesMemCache.delete(cacheKey);
+  }
+
+  const cached = await getAsync(cacheKey);
   if (isFresh(cached) && cached.data?.uuid) {
     try {
       const result = await fetchSeries(cached.data.uuid);
       if (Number(result.series.anilist_id) === id) {
         const episodes = normalizeEpisodeRows(result.episodes);
-        if (episodes.length) return { ...result, episodes, uuid: String(result.series.uuid ?? cached.data.uuid) };
-      }
-    } catch {}
-    del(cacheKey);
-  }
-
-  const titles = buildTitles(media, anizip);
-  const queries = buildTitleSearchQueries(titles, 20);
-  const candidates = new Map();
-  const queryPages = [];
-  const searchErrors = [];
-
-  const addResults = (results) => {
-    for (const item of results) {
-      if (item?.id && !candidates.has(String(item.id))) candidates.set(String(item.id), item);
-    }
-  };
-
-  for (const query of queries) {
-    try {
-      const page = await search(query);
-      queryPages.push({ query, totalPages: page.totalPages, firstPage: page.results });
-      addResults(page.results);
-      const exact = page.results.find((item) => catalogAniListId(item) === id);
-      if (exact) {
-        const result = await fetchSeries(exact.id);
-        if (Number(result.series.anilist_id) === id) {
-          const episodes = normalizeEpisodeRows(result.episodes);
-          if (episodes.length) {
-            const resolved = { ...result, episodes, uuid: String(result.series.uuid ?? exact.id) };
-            set(cacheKey, { uuid: resolved.uuid }, SHOW_IDENTITY_TTL);
-            return resolved;
-          }
+        if (episodes.length) {
+          seriesMemCache.set(cacheKey, { uuid: cached.data.uuid, expiresAt: Date.now() + SERIES_MEM_TTL });
+          return { ...result, episodes, uuid: String(result.series.uuid ?? cached.data.uuid) };
         }
       }
-    } catch (error) {
-      searchErrors.push(error);
-      if (error.status === 429) break;
-    }
+    } catch {}
+    await delAsync(cacheKey);
   }
 
-  const scoreCandidate = (item) => {
-    const itemTitles = candidateTitles(item);
-    return titleMarkersConflict(titles, itemTitles, media?.format)
-      ? 0
-      : titleIdentityScore(titles, itemTitles);
-  };
-  const ranked = [...candidates.values()].map((item) => ({ item, score: scoreCandidate(item) }))
-    .filter((candidate) => candidate.score >= 0.42)
-    .sort((left, right) => right.score - left.score);
+  return dedupeInflight(seriesInflight, String(id), async () => {
+    const titles = buildTitles(media, anizip);
+    const queries = buildTitleSearchQueries(titles, 20);
+    const candidates = new Map();
+    const queryPages = [];
+    const searchErrors = [];
 
-  const verify = async (item) => {
-    try {
-      const result = await fetchSeries(item.id);
-      if (Number(result.series.anilist_id) !== id) return null;
-      const episodes = normalizeEpisodeRows(result.episodes);
-      if (!episodes.length) return null;
-      const resolved = { ...result, episodes, uuid: String(result.series.uuid ?? item.id) };
-      set(cacheKey, { uuid: resolved.uuid }, SHOW_IDENTITY_TTL);
-      return resolved;
-    } catch {
-      return null;
-    }
-  };
+    const addResults = (results) => {
+      for (const item of results) {
+        if (item?.id && !candidates.has(String(item.id))) candidates.set(String(item.id), item);
+      }
+    };
 
-  for (const { item } of ranked) {
-    const result = await verify(item);
-    if (result) return result;
-  }
+    const rememberUuid = async (uuid) => {
+      seriesMemCache.set(cacheKey, { uuid, expiresAt: Date.now() + SERIES_MEM_TTL });
+      while (seriesMemCache.size > 256) seriesMemCache.delete(seriesMemCache.keys().next().value);
+      await setAsync(cacheKey, { uuid }, SHOW_IDENTITY_TTL);
+    };
 
-  for (const { query, totalPages, firstPage } of queryPages) {
-    if (totalPages < 2 || !firstPage.some((item) => scoreCandidate(item) >= 0.42)) continue;
-    for (let pageNumber = 2; pageNumber <= totalPages; pageNumber++) {
+    for (const query of queries) {
       try {
-        const page = await search(query, pageNumber);
+        const page = await search(query);
+        queryPages.push({ query, totalPages: page.totalPages, firstPage: page.results });
         addResults(page.results);
         const exact = page.results.find((item) => catalogAniListId(item) === id);
         if (exact) {
-          const result = await verify(exact);
-          if (result) return result;
-        }
-        const pageCandidates = page.results
-          .map((item) => ({ item, score: scoreCandidate(item) }))
-          .filter((candidate) => candidate.score >= 0.42)
-          .sort((left, right) => right.score - left.score);
-        for (const { item } of pageCandidates) {
-          const result = await verify(item);
-          if (result) return result;
+          const result = await fetchSeries(exact.id);
+          if (Number(result.series.anilist_id) === id) {
+            const episodes = normalizeEpisodeRows(result.episodes);
+            if (episodes.length) {
+              const resolved = { ...result, episodes, uuid: String(result.series.uuid ?? exact.id) };
+              await rememberUuid(resolved.uuid);
+              return resolved;
+            }
+          }
         }
       } catch (error) {
         searchErrors.push(error);
-        if (error.status === 429) break;
+        if (error.status === 403 || error.status === 429) break;
       }
     }
-  }
 
-  const rateLimit = searchErrors.find((error) => error.status === 429);
-  if (rateLimit) throw rateLimit;
-  throw new Error(`Pahenime has no verified catalog match for AniList ${id}`);
+    const scoreCandidate = (item) => {
+      const itemTitles = candidateTitles(item);
+      return titleMarkersConflict(titles, itemTitles, media?.format)
+        ? 0
+        : titleIdentityScore(titles, itemTitles);
+    };
+    const ranked = [...candidates.values()].map((item) => ({ item, score: scoreCandidate(item) }))
+      .filter((candidate) => candidate.score >= 0.42)
+      .sort((left, right) => right.score - left.score);
+
+    const verify = async (item) => {
+      try {
+        const result = await fetchSeries(item.id);
+        if (Number(result.series.anilist_id) !== id) return null;
+        const episodes = normalizeEpisodeRows(result.episodes);
+        if (!episodes.length) return null;
+        const resolved = { ...result, episodes, uuid: String(result.series.uuid ?? item.id) };
+        await rememberUuid(resolved.uuid);
+        return resolved;
+      } catch {
+        return null;
+      }
+    };
+
+    for (const { item } of ranked) {
+      const result = await verify(item);
+      if (result) return result;
+    }
+
+    for (const { query, totalPages, firstPage } of queryPages) {
+      if (totalPages < 2 || !firstPage.some((item) => scoreCandidate(item) >= 0.42)) continue;
+      for (let pageNumber = 2; pageNumber <= totalPages; pageNumber++) {
+        try {
+          const page = await search(query, pageNumber);
+          addResults(page.results);
+          const exact = page.results.find((item) => catalogAniListId(item) === id);
+          if (exact) {
+            const result = await verify(exact);
+            if (result) return result;
+          }
+          const pageCandidates = page.results
+            .map((item) => ({ item, score: scoreCandidate(item) }))
+            .filter((candidate) => candidate.score >= 0.42)
+            .sort((left, right) => right.score - left.score);
+          for (const { item } of pageCandidates) {
+            const result = await verify(item);
+            if (result) return result;
+          }
+        } catch (error) {
+          searchErrors.push(error);
+          if (error.status === 403 || error.status === 429) break;
+        }
+      }
+    }
+
+    const rateLimit = searchErrors.find((error) => error.status === 429);
+    if (rateLimit) throw rateLimit;
+    const accessError = searchErrors.find((error) => error.status === 403);
+    if (accessError) throw accessError;
+    throw new Error(`Pahenime has no verified catalog match for AniList ${id}`);
+  });
 }
 
-function episodeLists(anilistId, episodes, ctx) {
+function thumbnailUrl(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const url = new URL(value, SITE);
+    return /^https?:$/.test(url.protocol) ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function episodeLists(anilistId, episodes, ctx, fallbackImage) {
   const sub = [];
   const dub = [];
   for (const episode of episodes) {
@@ -221,7 +276,7 @@ function episodeLists(anilistId, episodes, ctx) {
       filler: meta.filler,
       uncensored: false,
       description: meta.description,
-      image: meta.image ?? episode.raw.thumbnail ?? null,
+      image: thumbnailUrl(episode.thumbnail) ?? thumbnailUrl(meta.image) ?? thumbnailUrl(fallbackImage),
       airDate: meta.airDate,
     };
     sub.push({
@@ -255,7 +310,7 @@ async function playbackSource(episode, audio, playerUrl) {
   const servers = Array.isArray(metadata.servers) ? metadata.servers : [];
   if (!audioTrack || !quality) return null;
 
-  for (const server of servers) {
+  for (const [serverIndex, server] of servers.entries()) {
     if (typeof server?.url !== "string") continue;
     const response = await fetchJson(`${SITE}/stream/start/${encodeURIComponent(episode.id)}`, playerUrl, {
       method: "POST",
@@ -277,9 +332,9 @@ async function playbackSource(episode, audio, playerUrl) {
     }
     if (!/^https?:$/.test(sourceUrl.protocol)) continue;
 
-    const manifestResponse = await fetch(sourceUrl.href, {
+    const manifestResponse = await wreqFetch(sourceUrl.href, {
+      session: "pahenime",
       headers: {
-        "User-Agent": UA,
         Accept: "*/*",
         Referer: playerUrl,
         Range: "bytes=0-65535",
@@ -295,9 +350,9 @@ async function playbackSource(episode, audio, playerUrl) {
 
     if (firstUri) {
       const segmentUrl = new URL(firstUri, sourceUrl);
-      const segmentResponse = await fetch(segmentUrl, {
+      const segmentResponse = await wreqFetch(segmentUrl, {
+        session: "pahenime",
         headers: {
-          "User-Agent": UA,
           Accept: "*/*",
           Referer: playerUrl,
           Range: "bytes=0-255",
@@ -305,27 +360,189 @@ async function playbackSource(episode, audio, playerUrl) {
       }).catch(() => null);
       if (segmentResponse?.ok) {
         const rawSegment = Buffer.from(await segmentResponse.arrayBuffer());
-        const box = rawSegment.toString("latin1").match(/(?:ftyp|styp|moof|moov|sidx)/);
-        if (box && box.index >= 4) {
-          const offset = box.index - 4;
-          const size = rawSegment.readUInt32BE(offset);
-          if (size >= 8 && offset + 8 <= rawSegment.length) segmentOffset = offset;
-        }
+        segmentOffset = mediaPayloadOffset(rawSegment);
       }
     }
+    if (segmentOffset === null) continue;
 
-    return {
+    const result = {
       url: sourceUrl.href,
       server: String(server.name ?? "Pahenime"),
+      serverIndex,
       quality: String(quality),
       audioTrack: {
         index: Number(audioTrack.index) || 0,
         language: String(audioTrack.lang ?? audioTrack.language ?? ""),
       },
-      wrapperOffsets: { manifest: manifestOffset, segment: segmentOffset },
+      manifestOffset,
+      segmentOffset,
     };
+    cacheSource(episode.id, result);
+    return result;
   }
   return null;
+}
+
+function mediaPayloadOffset(data) {
+  const types = ["ftyp", "styp", "moof", "moov", "sidx"];
+  let earliest = null;
+  for (const type of types) {
+    const marker = Buffer.from(type);
+    let index = data.indexOf(marker);
+    while (index >= 4) {
+      const offset = index - 4;
+      const size = data.readUInt32BE(offset);
+      if (size >= 8 && (size === 0 || offset + size <= data.length)) {
+        if (earliest === null || offset < earliest) earliest = offset;
+        break;
+      }
+      index = data.indexOf(marker, index + 1);
+    }
+  }
+  return earliest;
+}
+
+function cacheSource(episodeId, source) {
+  const key = `${episodeId}:${source.quality}:${source.audioTrack.index}:${source.serverIndex}`;
+  sourceCache.delete(key);
+  sourceCache.set(key, { source, expiresAt: Date.now() + SOURCE_TTL });
+  while (sourceCache.size > 256) sourceCache.delete(sourceCache.keys().next().value);
+}
+
+async function resolveSource(episodeId, quality, audioIndex, serverIndex, playerUrl) {
+  const key = `${episodeId}:${quality}:${audioIndex}:${serverIndex}`;
+  const cached = sourceCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.source;
+  if (sourceInflight.has(key)) return sourceInflight.get(key);
+
+  const pending = (async () => {
+    const metadata = await fetchJson(`${SITE}/stream/metadata/${encodeURIComponent(episodeId)}`, playerUrl);
+    const qualities = Array.isArray(metadata.resolutions) ? metadata.resolutions : [];
+    const tracks = Array.isArray(metadata.audioTracks) ? metadata.audioTracks : [];
+    const servers = Array.isArray(metadata.servers) ? metadata.servers : [];
+    if (!qualities.some((item) => String(item.quality) === quality)) throw new Error("Pahenime quality is no longer available");
+    if (!tracks.some((item) => Number(item.index) === audioIndex)) throw new Error("Pahenime audio track is no longer available");
+    const server = servers[serverIndex];
+    if (!server || typeof server.url !== "string") throw new Error("Pahenime server is no longer available");
+    const result = await fetchJson(`${SITE}/stream/start/${encodeURIComponent(episodeId)}`, playerUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+      },
+      body: JSON.stringify({ quality, audioIndex, serverUrl: server.url }),
+    });
+    let sourceUrl;
+    try {
+      sourceUrl = new URL(result?.streamUrl);
+    } catch {
+      throw new Error("Pahenime returned an invalid stream URL");
+    }
+    if (sourceUrl.protocol !== "https:") throw new Error("Pahenime returned an unsupported stream URL");
+    const source = { url: sourceUrl.href, server: String(server.name ?? "Pahenime"), serverIndex, quality, audioIndex };
+    cacheSource(episodeId, { ...source, audioTrack: { index: audioIndex } });
+    return source;
+  })();
+
+  sourceInflight.set(key, pending);
+  try {
+    return await pending;
+  } finally {
+    sourceInflight.delete(key);
+  }
+}
+
+function proxyUrl(requestUrl, context, resource) {
+  const url = new URL("/stream/pahenime", requestUrl);
+  url.searchParams.set("episode", context.episode);
+  url.searchParams.set("quality", context.quality);
+  url.searchParams.set("audioIndex", String(context.audioIndex));
+  url.searchParams.set("serverIndex", String(context.serverIndex));
+  if (resource) url.searchParams.set("resource", resource);
+  return url.href;
+}
+
+function rewriteManifest(text, baseUrl, requestUrl, context) {
+  return text.split(/\r?\n/).map((line) => {
+    if (line.startsWith("#")) {
+      return line.replace(/URI="([^"]+)"/g, (_, uri) => {
+        const target = new URL(uri, baseUrl);
+        return `URI="${proxyUrl(requestUrl, context, target.href)}"`;
+      });
+    }
+    const uri = line.trim();
+    return uri ? proxyUrl(requestUrl, context, new URL(uri, baseUrl).href) : line;
+  }).join("\n");
+}
+
+function streamResponse(body, contentType, status = 200) {
+  return new Response(body, {
+    status,
+    headers: {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET,HEAD,OPTIONS",
+      "Access-Control-Allow-Headers": "Range",
+      "Cache-Control": "private, max-age=30",
+      "Content-Type": contentType,
+    },
+  });
+}
+
+async function handleStream(request) {
+  const requestUrl = new URL(request.url);
+  const episode = requestUrl.searchParams.get("episode") ?? "";
+  const quality = requestUrl.searchParams.get("quality") ?? "";
+  const audioIndex = Number(requestUrl.searchParams.get("audioIndex"));
+  const serverIndex = Number(requestUrl.searchParams.get("serverIndex"));
+  const resource = requestUrl.searchParams.get("resource") ?? "";
+  if (!/^[\w-]{8,128}$/.test(episode) || !/^\d{2,4}p$/i.test(quality)
+    || !Number.isInteger(audioIndex) || audioIndex < 0
+    || !Number.isInteger(serverIndex) || serverIndex < 0) {
+    return streamResponse("Invalid Pahenime stream parameters", "text/plain; charset=utf-8", 400);
+  }
+
+  const playerUrl = new URL("/player", SITE);
+  playerUrl.searchParams.set("id", episode);
+  const context = { episode, quality, audioIndex, serverIndex };
+  try {
+    const source = await resolveSource(episode, quality, audioIndex, serverIndex, playerUrl.href);
+    let upstreamUrl = new URL(source.url);
+    if (resource) {
+      upstreamUrl = new URL(resource, source.url);
+      const sourceBase = new URL("./", source.url);
+      if (upstreamUrl.origin !== sourceBase.origin || !upstreamUrl.pathname.startsWith(sourceBase.pathname)) {
+        return streamResponse("Invalid Pahenime media path", "text/plain; charset=utf-8", 400);
+      }
+    }
+
+    const upstream = await wreqFetch(upstreamUrl, {
+      session: "pahenime",
+      headers: { Accept: "*/*", Referer: playerUrl.href },
+    });
+    if (!upstream.ok) return streamResponse("Pahenime media request failed", "text/plain; charset=utf-8", upstream.status);
+    const raw = Buffer.from(await upstream.arrayBuffer());
+    const manifestOffset = raw.indexOf(Buffer.from("#EXTM3U"));
+    if (manifestOffset >= 0) {
+      const text = raw.subarray(manifestOffset).toString("utf8");
+      const rewritten = rewriteManifest(text, upstreamUrl.href, requestUrl, context);
+      return streamResponse(rewritten, "application/vnd.apple.mpegurl; charset=utf-8");
+    }
+
+    const offset = mediaPayloadOffset(raw);
+    if (offset !== null) return streamResponse(raw.subarray(offset), "video/mp4");
+    return streamResponse(raw, upstream.headers.get("content-type") ?? "application/octet-stream");
+  } catch (error) {
+    return streamResponse(error.message, "text/plain; charset=utf-8", error.status ?? 502);
+  }
+}
+
+function buildProxiedStream(request, episode, source) {
+  return proxyUrl(request.url, {
+    episode: episode.id,
+    quality: source.quality,
+    audioIndex: source.audioTrack.index,
+    serverIndex: source.serverIndex,
+  });
 }
 
 export async function getEpisodes(anilistId, ctx = {}) {
@@ -339,11 +556,11 @@ export async function getEpisodes(anilistId, ctx = {}) {
       malId: result.series.mal_id ?? media.idMal ?? null,
       source: "pahenime",
     },
-    episodes: episodeLists(anilistId, result.episodes, { ...ctx, media }),
+    episodes: episodeLists(anilistId, result.episodes, { ...ctx, media }, result.series.cover_image),
   };
 }
 
-async function handleWatch(anilistId, audio, episodeNumber) {
+async function handleWatch(anilistId, audio, episodeNumber, request) {
   if (audio !== "sub" && audio !== "dub") return json({ error: "audio must be sub or dub" }, 400);
   const media = await getMedia(anilistId);
   if (!media) return json({ error: `Could not resolve AniList ID ${anilistId}` }, 400);
@@ -367,16 +584,15 @@ async function handleWatch(anilistId, audio, episodeNumber) {
   try {
     const source = await playbackSource(episode, audio, player.href);
     if (source) streams.push({
-      url: source.url,
+      url: buildProxiedStream(request, episode, source),
       type: "hls",
       server: source.server,
-      referer: player.href,
+      referer: new URL(request.url).origin + "/",
       priority: 4,
       isActive: false,
       quality: source.quality,
       audioTrack: source.audioTrack,
-      wrappedFormat: "image-wrapped-hls",
-      wrapperOffsets: source.wrapperOffsets,
+      proxied: true,
     });
   } catch {}
 
@@ -405,10 +621,11 @@ export default {
     }
 
     const path = new URL(request.url).pathname;
-    let match = path.match(/^\/watch\/pahenime\/(\d+)\/(sub|dub)\/pahenime-(\d+(?:\.\d+)?)\/?$/);
+    if (path === "/stream/pahenime" || path === "/stream/paheanime") return handleStream(request);
+    let match = path.match(/^\/watch\/(?:pahenime|paheanime)\/(\d+)\/(sub|dub)\/(?:pahenime|paheanime)-(\d+(?:\.\d+)?)\/?$/);
     try {
-      if (match) return await handleWatch(match[1], match[2], match[3]);
-      match = path.match(/^\/episodes\/pahenime\/(\d+)\/?$/);
+      if (match) return await handleWatch(match[1], match[2], match[3], request);
+      match = path.match(/^\/episodes\/(?:pahenime|paheanime)\/(\d+)\/?$/);
       if (match) return json(await getEpisodes(Number(match[1])));
       return json({ error: "Not found" }, 404);
     } catch (error) {

@@ -26,12 +26,98 @@ const SEARCH_TTL = 120_000;
 
 const searchCache = new Map();
 const searchInflight = new Map();
+const seriesMemCache = new Map();
 const seriesInflight = new Map();
+const offsetMemCache = new Map();
 const offsetInflight = new Map();
 const pageCache = new Map();
 const pageInflight = new Map();
 const sourceCache = new Map();
 const sourceInflight = new Map();
+const langMemCache = new Map();
+
+const LANGUAGE_INFO = {
+  jpn: { code: "jpn", name: "Japanese" },
+  eng: { code: "eng", name: "English" },
+  hin: { code: "hin", name: "Hindi" },
+  tam: { code: "tam", name: "Tamil" },
+  tel: { code: "tel", name: "Telugu" },
+  mal: { code: "mal", name: "Malayalam" },
+  kan: { code: "kan", name: "Kannada" },
+  ben: { code: "ben", name: "Bengali" },
+  mar: { code: "mar", name: "Marathi" },
+  kor: { code: "kor", name: "Korean" },
+  zho: { code: "zho", name: "Chinese" },
+  spa: { code: "spa", name: "Spanish" },
+  fre: { code: "fra", name: "French" },
+  fra: { code: "fra", name: "French" },
+  deu: { code: "deu", name: "German" },
+  por: { code: "por", name: "Portuguese" },
+  ita: { code: "ita", name: "Italian" },
+  rus: { code: "rus", name: "Russian" },
+  ara: { code: "ara", name: "Arabic" },
+  ind: { code: "ind", name: "Indonesian" },
+};
+
+const LANGUAGE_ALIASES = {
+  ja: "jpn", jp: "jpn", jpn: "jpn", japanese: "jpn",
+  en: "eng", eng: "eng", english: "eng",
+  hi: "hin", hin: "hin", hindi: "hin",
+  ta: "tam", tam: "tam", tamil: "tam",
+  te: "tel", tel: "tel", telugu: "tel",
+  ml: "mal", mal: "mal", malayalam: "mal",
+  kn: "kan", kan: "kan", kannada: "kan",
+  bn: "ben", ben: "ben", bengali: "ben",
+  mr: "mar", mar: "mar", marathi: "mar",
+  ko: "kor", kor: "kor", korean: "kor",
+  zh: "zho", chi: "zho", zho: "zho", chinese: "zho",
+  es: "spa", spa: "spa", spanish: "spa",
+  fr: "fra", fre: "fra", fra: "fra", french: "fra",
+  de: "deu", ger: "deu", deu: "deu", german: "deu",
+  pt: "por", por: "por", portuguese: "por",
+  it: "ita", ita: "ita", italian: "ita",
+  ru: "rus", rus: "rus", russian: "rus",
+  ar: "ara", ara: "ara", arabic: "ara",
+  id: "ind", ind: "ind", indonesian: "ind",
+};
+
+function setBounded(map, key, value, maxSize = 128) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) map.delete(map.keys().next().value);
+}
+
+function normalizeLanguageCode(raw) {
+  const cleaned = String(raw ?? "").trim().toLowerCase().split(/[-_\s(]/)[0];
+  if (!cleaned) return "";
+  return LANGUAGE_ALIASES[cleaned] ?? cleaned;
+}
+
+function normalizeLanguageEntry(rawCode, rawName) {
+  const fromCode = normalizeLanguageCode(rawCode);
+  const fromName = normalizeLanguageCode(rawName);
+  const code = fromCode || fromName || null;
+  const known = code ? LANGUAGE_INFO[code] : null;
+  const cleanName = String(rawName ?? "").trim();
+  const name = cleanName && cleanName.toLowerCase() !== code
+    ? cleanName
+    : known?.name ?? (cleanName || (code ? code.toUpperCase() : "Unknown"));
+  return {
+    name,
+    code: code || name.toLowerCase().replace(/[^a-z0-9]+/g, ""),
+  };
+}
+
+function extractSlugFromInput(raw) {
+  const value = decodeURIComponent(String(raw ?? "").trim());
+  if (!value) return "";
+  let m = value.match(/^\/?watch\/animesalt\/\d+\/(?:sub|dub)\/animesalt-([a-z0-9-]+)\/?$/i);
+  if (m) return m[1];
+  m = value.match(/^animesalt-([a-z0-9-]+)$/i);
+  if (m) return m[1];
+  if (/^[a-z0-9-]+$/i.test(value)) return value;
+  return "";
+}
 
 async function requestText(url, headers = {}, options = {}) {
   const response = await fetchWithTimeout(url, {
@@ -87,8 +173,7 @@ async function search(query) {
     const url = new URL("/", SITE);
     url.searchParams.set("s", query);
     const results = parseSearchResults(await fetchHtml(url.href));
-    searchCache.set(key, { results, expiresAt: Date.now() + SEARCH_TTL });
-    while (searchCache.size > 160) searchCache.delete(searchCache.keys().next().value);
+    setBounded(searchCache, key, { results, expiresAt: Date.now() + SEARCH_TTL }, 160);
     return results.map((item) => ({ ...item }));
   });
 }
@@ -129,8 +214,14 @@ function baseSearchTitle(title) {
 
 async function fullPrequelOffset(anilistId, media) {
   const cacheKey = `np:animesalt-offset:${anilistId}`;
+  const mem = offsetMemCache.get(cacheKey);
+  if (mem && mem.expiresAt > Date.now()) return mem.data;
+
   const cached = await getAsync(cacheKey);
-  if (isFresh(cached)) return cached.data;
+  if (isFresh(cached)) {
+    setBounded(offsetMemCache, cacheKey, { data: cached.data, expiresAt: Date.now() + ANIMESALT_STATIC_TTL });
+    return cached.data;
+  }
 
   return dedupeInflight(offsetInflight, String(anilistId), async () => {
     const includeShort = String(media?.format ?? "").toUpperCase() === "SPECIAL";
@@ -158,6 +249,7 @@ async function fullPrequelOffset(anilistId, media) {
       currentId = Number(prequel.id);
       visited.add(currentId);
     }
+    setBounded(offsetMemCache, cacheKey, { data: offset, expiresAt: Date.now() + ANIMESALT_STATIC_TTL });
     await setAsync(cacheKey, offset, ANIMESALT_STATIC_TTL);
     return offset;
   });
@@ -282,8 +374,14 @@ function mapAniListInstallment(series, media, titles, expected, relationOffset) 
 
 async function resolveSeries(anilistId, ctx = {}) {
   const cacheKey = `np:match4:animesalt:${anilistId}`;
+  const mem = seriesMemCache.get(cacheKey);
+  if (mem && mem.expiresAt > Date.now()) return mem.data;
+
   const cached = await getAsync(cacheKey);
-  if (isFresh(cached)) return cached.data;
+  if (isFresh(cached)) {
+    setBounded(seriesMemCache, cacheKey, { data: cached.data, expiresAt: Date.now() + ANIMESALT_STATIC_TTL });
+    return cached.data;
+  }
 
   return dedupeInflight(seriesInflight, String(anilistId), async () => {
     const media = ctx.media ?? await getMedia(anilistId);
@@ -314,7 +412,6 @@ async function resolveSeries(anilistId, ctx = {}) {
     let relationOffset = null;
     try { relationOffset = await fullPrequelOffset(anilistId, media); } catch {}
 
-    // Probe top 3 candidates in parallel first, then fall back to remaining ranked candidates
     const topBatch = ranked.slice(0, 3);
     const topSettled = await Promise.allSettled(topBatch.map(async ({ candidate }) => {
       const series = await loadSeries(candidate);
@@ -325,6 +422,7 @@ async function resolveSeries(anilistId, ctx = {}) {
       if (item.status === "fulfilled" && item.value.episodes.length) {
         const { candidate, series, episodes } = item.value;
         const resolved = { ...series, episodes, mediaTitle: media.title?.english ?? media.title?.romaji ?? candidate.title };
+        setBounded(seriesMemCache, cacheKey, { data: resolved, expiresAt: Date.now() + ANIMESALT_STATIC_TTL });
         await setAsync(cacheKey, resolved, ANIMESALT_STATIC_TTL);
         return resolved;
       }
@@ -336,6 +434,7 @@ async function resolveSeries(anilistId, ctx = {}) {
         const episodes = mapAniListInstallment(series, media, titles, expected, relationOffset);
         if (!episodes.length) continue;
         const resolved = { ...series, episodes, mediaTitle: media.title?.english ?? media.title?.romaji ?? candidate.title };
+        setBounded(seriesMemCache, cacheKey, { data: resolved, expiresAt: Date.now() + ANIMESALT_STATIC_TTL });
         await setAsync(cacheKey, resolved, ANIMESALT_STATIC_TTL);
         return resolved;
       } catch {}
@@ -427,10 +526,53 @@ function filterLanguages(languages, audio) {
   });
 }
 
-function preferredLanguage(languages, audio) {
+function preferredLanguage(languages, audio, requestedLang = "") {
+  if (requestedLang) {
+    const matched = findMatchingTrack(languages, requestedLang);
+    if (matched) return matched;
+  }
   const eligible = filterLanguages(languages, audio);
-  if (audio === "sub") return eligible.find((item) => isJapanese(item.language) || isJapanese(item.name)) ?? null;
-  return eligible.find((item) => /^(?:en|eng|english)(?:[-_].*)?$/i.test(`${item.language} ${item.name}`)) ?? eligible[0] ?? null;
+  if (audio === "sub") return eligible.find((item) => isJapanese(item.language) || isJapanese(item.name)) ?? languages[0] ?? null;
+  return eligible.find((item) => /^(?:en|eng|english)(?:[-_].*)?$/i.test(`${item.language} ${item.name}`))
+    ?? eligible[0]
+    ?? languages[0]
+    ?? null;
+}
+
+function findMatchingTrack(tracks, requested) {
+  const raw = String(requested ?? "").trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  const norm = normalizeLanguageCode(raw);
+
+  return tracks.find((track) => {
+    const tLang = String(track.language ?? "").trim().toLowerCase();
+    const tName = String(track.name ?? "").trim().toLowerCase();
+    const tNorm = normalizeLanguageCode(tLang) || normalizeLanguageCode(tName);
+    return tLang === lower || tName === lower || (norm && tNorm === norm);
+  }) ?? null;
+}
+
+function buildAvailableLanguages(ravokTracks, frames = []) {
+  const seen = new Set();
+  const list = [];
+  for (const track of ravokTracks) {
+    const entry = normalizeLanguageEntry(track.language, track.name);
+    if (seen.has(entry.code)) continue;
+    seen.add(entry.code);
+    list.push(entry);
+  }
+  if (list.length > 0) return list;
+
+  for (const frame of frames) {
+    for (const item of frame.languages ?? []) {
+      const entry = normalizeLanguageEntry("", item.language);
+      if (seen.has(entry.code)) continue;
+      seen.add(entry.code);
+      list.push(entry);
+    }
+  }
+  return list;
 }
 
 async function episodePage(slug) {
@@ -440,8 +582,7 @@ async function episodePage(slug) {
   return dedupeInflight(pageInflight, slug, async () => {
     const url = absoluteUrl(`/episode/${encodeURIComponent(slug)}/`);
     const data = { url, html: await fetchHtml(url) };
-    pageCache.set(slug, { data, expiresAt: Date.now() + PAGE_TTL });
-    while (pageCache.size > 128) pageCache.delete(pageCache.keys().next().value);
+    setBounded(pageCache, slug, { data, expiresAt: Date.now() + PAGE_TTL });
     return data;
   });
 }
@@ -503,8 +644,10 @@ async function resolveRavokSource(slug, preloadedPage = null) {
       frames,
       allowedOrigins: new Set([new URL(manifestUrl).origin]),
     };
-    sourceCache.set(slug, { data: dataResult, expiresAt: expires > Date.now() ? expires - 15_000 : Date.now() + SOURCE_TTL });
-    while (sourceCache.size > 128) sourceCache.delete(sourceCache.keys().next().value);
+    setBounded(sourceCache, slug, {
+      data: dataResult,
+      expiresAt: expires > Date.now() ? expires - 15_000 : Date.now() + SOURCE_TTL,
+    });
     return dataResult;
   });
 }
@@ -517,33 +660,56 @@ function streamUrl(requestUrl, slug, audio, language, resource = "") {
 }
 
 function rewriteManifest(manifest, source, baseUrl, requestUrl, slug, audio, language) {
-  const chosen = source.audioTracks.find((track) => track.language === language || track.name === language);
-  const rewriteResource = (uri) => {
+  const chosen = findMatchingTrack(source.audioTracks, language)
+    ?? source.audioTracks.find((track) => track.language === language || track.name === language);
+  const rewriteResource = (uri, trackLang = language) => {
     const target = new URL(uri, baseUrl);
     if (target.protocol !== "https:" || target.username || target.password) throw new Error("AnimeSalt returned an invalid media URL");
     source.allowedOrigins.add(target.origin);
-    return streamUrl(requestUrl, slug, audio, language, target.href);
+    return streamUrl(requestUrl, slug, audio, trackLang, target.href);
   };
-  return manifest.split(/\r?\n/).map((line) => {
+
+  let seenHeader = false;
+  const out = [];
+  for (let line of manifest.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (/^#EXTM3U$/i.test(trimmed)) {
+      if (seenHeader) continue;
+      seenHeader = true;
+      out.push("#EXTM3U");
+      continue;
+    }
+    if (trimmed === "#") continue;
+
     if (/^#EXT-X-MEDIA:/i.test(line) && /\bTYPE=AUDIO\b/i.test(line)) {
       const attrs = {};
       for (const match of line.slice(line.indexOf(":") + 1).matchAll(/([A-Z0-9-]+)=((?:"[^"]*")|[^,]*)/gi)) {
         attrs[match[1].toLowerCase()] = match[2].replace(/^"|"$/g, "");
       }
-      const selected = chosen
-        && (attrs.language || attrs.name) === (chosen.language || chosen.name)
-        && (!attrs.name || attrs.name === chosen.name);
+      const chosenNorm = chosen ? normalizeLanguageCode(chosen.language || chosen.name) : "";
+      const attrNorm = normalizeLanguageCode(attrs.language || attrs.name);
+      const selected = chosen && (
+        (chosenNorm && attrNorm && chosenNorm === attrNorm)
+        || ((attrs.language || attrs.name) === (chosen.language || chosen.name) && (!attrs.name || attrs.name === chosen.name))
+      );
       const defaultFlag = selected ? "YES" : "NO";
       line = /\bDEFAULT=(?:YES|NO)/i.test(line)
         ? line.replace(/\bDEFAULT=(?:YES|NO)/i, `DEFAULT=${defaultFlag}`)
         : `${line},DEFAULT=${defaultFlag}`;
+      line = /\bAUTOSELECT=(?:YES|NO)/i.test(line)
+        ? line.replace(/\bAUTOSELECT=(?:YES|NO)/i, "AUTOSELECT=YES")
+        : `${line},AUTOSELECT=YES`;
+      const trackLang = attrs.language || attrNorm || language;
+      out.push(line.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${rewriteResource(uri, trackLang)}"`));
+      continue;
     }
     if (line.startsWith("#")) {
-      return line.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${rewriteResource(uri)}"`);
+      out.push(line.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${rewriteResource(uri)}"`));
+      continue;
     }
-    const uri = line.trim();
-    return uri ? rewriteResource(uri) : line;
-  }).join("\n");
+    out.push(trimmed ? rewriteResource(trimmed) : line);
+  }
+  return out.join("\n");
 }
 
 function mediaResponse(body, status = 200, headers = {}) {
@@ -551,8 +717,9 @@ function mediaResponse(body, status = 200, headers = {}) {
     status,
     headers: {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET,HEAD,OPTIONS",
-      "Access-Control-Allow-Headers": "Range",
+      "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+      "Access-Control-Allow-Headers": "Range, Origin, Accept",
+      "Access-Control-Expose-Headers": "Content-Length, Content-Range, Content-Type, Accept-Ranges",
       "Cache-Control": "private, max-age=30",
       ...headers,
     },
@@ -568,38 +735,91 @@ function isTransportStream(data) {
   return true;
 }
 
-async function handleStream(request, slug, audio) {
+async function handleStream(request, rawSlug, rawAudio) {
+  const slug = String(rawSlug ?? "").trim();
+  const audio = String(rawAudio ?? "").trim().toLowerCase();
+  if (!/^[a-z0-9-]+$/i.test(slug) || slug.length > 200) {
+    return json({ success: false, error: "Invalid AnimeSalt episode slug" }, 400);
+  }
+  if (audio !== "sub" && audio !== "dub") {
+    return json({ success: false, error: "Category must be 'sub' or 'dub'" }, 400);
+  }
+
   const requestUrl = new URL(request.url);
+  const rawLang = (requestUrl.searchParams.get("lang") ?? "").trim();
+  if (rawLang && !/^[a-z0-9_-]{1,32}$/i.test(rawLang)) {
+    return json({ success: false, error: "Invalid lang parameter" }, 400);
+  }
+
   const resourceParam = requestUrl.searchParams.get("resource") ?? "";
   try {
     const source = await resolveRavokSource(slug);
-    const preferred = preferredLanguage(source.audioTracks, audio);
-    const requested = requestUrl.searchParams.get("lang") || preferred?.language || preferred?.name;
-    const selected = source.audioTracks.find((track) => track.language === requested || track.name === requested);
-    if (!selected) return mediaResponse("Requested AnimeSalt audio track is unavailable", 404, { "Content-Type": "text/plain; charset=utf-8" });
+    const availableLanguages = buildAvailableLanguages(source.audioTracks, source.frames);
+    let selected = null;
+    if (rawLang) {
+      selected = findMatchingTrack(source.audioTracks, rawLang);
+      if (!selected) {
+        return json({
+          success: false,
+          error: `Requested AnimeSalt audio track '${rawLang}' is unavailable`,
+          availableLanguages,
+        }, 404);
+      }
+    } else {
+      selected = preferredLanguage(source.audioTracks, audio);
+      if (!selected) {
+        return json({
+          success: false,
+          error: "Requested AnimeSalt audio track is unavailable",
+          availableLanguages,
+        }, 404);
+      }
+    }
+
     let upstreamUrl = source.manifestUrl;
     if (resourceParam) {
       let target;
       try { target = new URL(Buffer.from(resourceParam, "base64url").toString("utf8")); }
-      catch { return mediaResponse("Invalid media URL", 400, { "Content-Type": "text/plain; charset=utf-8" }); }
+      catch { return json({ success: false, error: "Invalid media URL" }, 400); }
       if (target.protocol !== "https:" || !source.allowedOrigins.has(target.origin) || target.username || target.password) {
-        return mediaResponse("Invalid media URL", 400, { "Content-Type": "text/plain; charset=utf-8" });
+        return json({ success: false, error: "Invalid media URL" }, 400);
       }
       upstreamUrl = target.href;
     }
+
     const headers = { "User-Agent": UA, Accept: "*/*", Referer: source.embedUrl };
     const range = request.headers.get("range");
     if (range) headers.Range = range;
-    const upstream = await fetchWithTimeout(upstreamUrl, { headers }, 8000);
-    if (!upstream.ok) return mediaResponse("AnimeSalt media request failed", upstream.status, { "Content-Type": "text/plain; charset=utf-8" });
+    const upstream = await fetchWithTimeout(upstreamUrl, {
+      method: request.method === "HEAD" ? "HEAD" : "GET",
+      headers,
+    }, 8000);
+    if (!upstream.ok) {
+      return json({ success: false, error: `AnimeSalt media request failed (HTTP ${upstream.status})` }, upstream.status >= 400 ? upstream.status : 502);
+    }
+
+    if (request.method === "HEAD") {
+      const headType = upstreamUrl.toLowerCase().includes(".m3u8")
+        ? "application/vnd.apple.mpegurl; charset=utf-8"
+        : upstream.headers.get("content-type") ?? "application/octet-stream";
+      return mediaResponse(null, upstream.status, { "Content-Type": headType });
+    }
+
     const raw = Buffer.from(await upstream.arrayBuffer());
     const text = raw.toString("utf8").replace(/^\uFEFF/, "").trimStart();
     if (text.startsWith("#EXTM3U")) {
-      const rewritten = rewriteManifest(text, source, upstreamUrl, requestUrl, slug, audio, selected.language || selected.name);
+      const selectedCode = normalizeLanguageCode(selected.language || selected.name) || selected.language || selected.name;
+      const rewritten = rewriteManifest(text, source, upstreamUrl, requestUrl, slug, audio, selectedCode);
       return mediaResponse(rewritten, 200, { "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8" });
     }
+
+    const upstreamType = upstream.headers.get("content-type");
     const responseHeaders = {
-      "Content-Type": isTransportStream(raw) ? "video/mp2t" : upstream.headers.get("content-type") ?? "application/octet-stream",
+      "Content-Type": isTransportStream(raw)
+        ? "video/mp2t"
+        : /\.aac(?:$|\?)/i.test(upstreamUrl)
+          ? "audio/aac"
+          : upstreamType ?? "application/octet-stream",
     };
     for (const name of ["content-range", "accept-ranges", "etag", "last-modified"]) {
       const value = upstream.headers.get(name);
@@ -607,7 +827,7 @@ async function handleStream(request, slug, audio) {
     }
     return mediaResponse(raw, upstream.status, responseHeaders);
   } catch (error) {
-    return mediaResponse(error.message, error.status ?? 502, { "Content-Type": "text/plain; charset=utf-8" });
+    return json({ success: false, error: error.message }, error.status ?? 502);
   }
 }
 
@@ -620,18 +840,29 @@ async function supportsAudio(episode) {
   try {
     const page = await episodePage(episode.slug);
     const frames = parseServerFrames(page.html);
+    let source = null;
+    try {
+      source = await resolveRavokSource(episode.slug, page);
+    } catch {}
+    const availableLanguages = buildAvailableLanguages(source?.audioTracks ?? [], frames);
+    if (source?.audioTracks?.length) {
+      return {
+        sub: source.audioTracks.some((track) => isJapanese(track.language) || isJapanese(track.name)),
+        dub: source.audioTracks.some((track) => !isJapanese(track.language) && !isJapanese(track.name)),
+        availableLanguages,
+      };
+    }
     const languages = frames.flatMap((frame) => frame.languages.map((item) => item.language));
-    if (languages.length) return {
-      sub: languages.some(isJapanese),
-      dub: languages.some((language) => !isJapanese(language)),
-    };
-    const source = await resolveRavokSource(episode.slug, page);
-    return {
-      sub: source.audioTracks.some((track) => isJapanese(track.language) || isJapanese(track.name)),
-      dub: source.audioTracks.some((track) => !isJapanese(track.language) && !isJapanese(track.name)),
-    };
+    if (languages.length) {
+      return {
+        sub: languages.some(isJapanese),
+        dub: languages.some((language) => !isJapanese(language)),
+        availableLanguages,
+      };
+    }
+    return { sub: true, dub: true, availableLanguages: [] };
   } catch {
-    return { sub: true, dub: true };
+    return { sub: true, dub: true, availableLanguages: [] };
   }
 }
 
@@ -639,7 +870,9 @@ export async function getEpisodes(anilistId, ctx = {}) {
   const media = ctx.media ?? await getMedia(anilistId);
   const series = await resolveSeries(anilistId, { ...ctx, media });
   const firstEpisode = series.episodes[0];
-  const availability = firstEpisode ? await supportsAudio(firstEpisode) : { sub: false, dub: false };
+  const availability = firstEpisode
+    ? await supportsAudio(firstEpisode)
+    : { sub: false, dub: false, availableLanguages: [] };
   const sub = [];
   const dub = [];
   for (const episode of series.episodes) {
@@ -667,13 +900,89 @@ export async function getEpisodes(anilistId, ctx = {}) {
     });
   }
   return {
-    meta: { id: series.slug, title: series.title, source: "animesalt", numbering: "aniList-installment" },
+    meta: {
+      id: series.slug,
+      title: series.title,
+      source: "animesalt",
+      numbering: "aniList-installment",
+      availableLanguages: availability.availableLanguages ?? [],
+    },
     episodes: { sub, dub },
+  };
+}
+
+function buildStreamsByLanguage(requestUrl, slug, audio, availableLanguages) {
+  const map = {};
+  for (const lang of availableLanguages) {
+    map[lang.code] = streamUrl(requestUrl, slug, audio, lang.code);
+  }
+  return map;
+}
+
+async function resolveEpisodeLanguages(slug) {
+  const cacheKey = `np:animesalt-langs:${slug}`;
+  const mem = langMemCache.get(cacheKey);
+  if (mem && mem.expiresAt > Date.now()) return mem.data;
+
+  const cached = await getAsync(cacheKey);
+  if (isFresh(cached)) {
+    setBounded(langMemCache, cacheKey, { data: cached.data, expiresAt: Date.now() + ANIMESALT_STATIC_TTL });
+    return cached.data;
+  }
+
+  const page = await episodePage(slug);
+  const frames = parseServerFrames(page.html);
+  let ravok = null;
+  try { ravok = await resolveRavokSource(slug, page); } catch {}
+  const availableLanguages = buildAvailableLanguages(ravok?.audioTracks ?? [], frames);
+  const result = { availableLanguages, hasRavok: Boolean(ravok?.audioTracks?.length) };
+  if (availableLanguages.length > 0) {
+    setBounded(langMemCache, cacheKey, { data: result, expiresAt: Date.now() + ANIMESALT_STATIC_TTL });
+    await setAsync(cacheKey, result, ANIMESALT_STATIC_TTL);
+  }
+  return result;
+}
+
+export async function getLanguages(rawEpisodeId, requestUrl, category = "sub") {
+  const slug = extractSlugFromInput(rawEpisodeId);
+  if (!slug) {
+    throw Object.assign(
+      new Error("Invalid or missing AnimeSalt episodeId. Expected e.g. 'watch/animesalt/151807/sub/animesalt-solo-leveling-1x1' or 'solo-leveling-1x1'"),
+      { status: 400 }
+    );
+  }
+  const audio = String(category || "sub").toLowerCase();
+  if (audio !== "sub" && audio !== "dub") {
+    throw Object.assign(new Error("category must be 'sub' or 'dub'"), { status: 400 });
+  }
+
+  const { availableLanguages } = await resolveEpisodeLanguages(slug);
+  if (!availableLanguages.length) {
+    throw Object.assign(new Error(`No audio languages found for AnimeSalt episode '${slug}'`), { status: 404 });
+  }
+
+  const defaultLang = (audio === "sub"
+    ? availableLanguages.find((l) => l.code === "jpn")
+    : availableLanguages.find((l) => l.code === "eng") ?? availableLanguages.find((l) => l.code !== "jpn"))
+    ?? availableLanguages[0];
+
+  return {
+    success: true,
+    data: {
+      episodeId: `animesalt-${slug}`,
+      slug,
+      defaultLanguage: defaultLang,
+      availableLanguages,
+      streamsByLanguage: buildStreamsByLanguage(requestUrl, slug, audio, availableLanguages),
+    },
   };
 }
 
 async function handleWatch(request, anilistId, audio, slug) {
   if (audio !== "sub" && audio !== "dub") return json({ error: "audio must be sub or dub" }, 400);
+  const requestUrl = new URL(request.url);
+  const requestedLang = (requestUrl.searchParams.get("lang") ?? "").trim();
+
   const media = await getMedia(anilistId);
   const series = await resolveSeries(anilistId, { media });
   const episode = series.episodes.find((item) => item.slug === slug);
@@ -682,52 +991,86 @@ async function handleWatch(request, anilistId, audio, slug) {
   const frames = parseServerFrames(page.html);
   let ravok;
   try { ravok = await resolveRavokSource(slug, page); } catch {}
-  const streams = [];
+
   const ravokTracks = ravok?.audioTracks ?? [];
-  const ravokEligible = filterLanguages(ravokTracks.map((track) => ({ ...track, language: track.language || track.name })), audio);
-  const activeRavok = preferredLanguage(ravokTracks.map((track) => ({ ...track, language: track.language || track.name })), audio);
-  for (const track of ravokEligible) {
-    const language = track.language || track.name;
+  const availableLanguages = buildAvailableLanguages(ravokTracks, frames);
+  const streamsByLanguage = buildStreamsByLanguage(request.url, slug, audio, availableLanguages);
+
+  const activeRavok = preferredLanguage(
+    ravokTracks.map((track) => ({ ...track, language: track.language || track.name })),
+    audio,
+    requestedLang
+  );
+  const defaultLanguage = activeRavok
+    ? normalizeLanguageEntry(activeRavok.language, activeRavok.name)
+    : (availableLanguages.find((l) => (audio === "sub" ? l.code === "jpn" : l.code === "eng"))
+        ?? availableLanguages[0]
+        ?? null);
+
+  const ravokEligible = filterLanguages(
+    ravokTracks.map((track) => ({ ...track, language: track.language || track.name })),
+    audio
+  );
+  const hlsTrackPool = [...ravokEligible];
+  if (activeRavok && !hlsTrackPool.some((t) => (t.language || t.name) === (activeRavok.language || activeRavok.name))) {
+    hlsTrackPool.unshift(activeRavok);
+  }
+  hlsTrackPool.sort((a, b) => {
+    const aActive = activeRavok && (a.language || a.name) === (activeRavok.language || activeRavok.name) ? 1 : 0;
+    const bActive = activeRavok && (b.language || b.name) === (activeRavok.language || activeRavok.name) ? 1 : 0;
+    return bActive - aActive;
+  });
+
+  const streams = [];
+  for (const track of hlsTrackPool) {
+    const norm = normalizeLanguageEntry(track.language, track.name);
+    const isCurrentActive = Boolean(defaultLanguage && defaultLanguage.code === norm.code);
     streams.push({
-      url: streamUrl(request.url, slug, audio, language),
+      url: streamUrl(request.url, slug, audio, norm.code),
       type: "hls",
       server: "Ravok",
-      referer: new URL(request.url).origin + "/",
+      referer: requestUrl.origin + "/",
       priority: 5,
-      isActive: Boolean(activeRavok && (activeRavok.language || activeRavok.name) === language),
-      language: track.name || track.language,
-      languageCode: track.language || null,
+      isActive: isCurrentActive,
+      language: norm.name,
+      languageCode: norm.code,
+      ...(isCurrentActive ? { defaultLanguage, availableLanguages, streamsByLanguage } : { availableLanguages }),
     });
   }
+
   const ravokFrame = frames.find((frame) => /ravok/i.test(new URL(frame.url).hostname));
-  if (ravokFrame && ravokEligible.length) {
+  if (ravokFrame && ravokTracks.length) {
     streams.push({
       url: ravokFrame.url,
       type: "embed",
       server: "Ravok",
       referer: page.url,
       priority: 4,
-      isActive: false,
-      ...(activeRavok ? { language: activeRavok.name || activeRavok.language, languageCode: activeRavok.language || null } : {}),
-      availableLanguages: ravokTracks.map((track) => ({ name: track.name, code: track.language })),
+      isActive: streams.length === 0,
+      ...(defaultLanguage ? { language: defaultLanguage.name, languageCode: defaultLanguage.code } : {}),
+      availableLanguages,
     });
   }
+
   for (const frame of frames) {
     if (frame === ravokFrame) continue;
     const variants = frame.languages.filter((item) => selectedForAudio(item.language, audio));
     if (variants.length) {
       const preferred = variants.find((item) => /english/i.test(item.language)) ?? variants[0];
-      for (const variant of variants) streams.push({
-        url: variant.url,
-        type: "embed",
-        server: frame.server,
-        referer: page.url,
-        priority: 3,
-        isActive: !ravokEligible.length && variant === preferred,
-        language: variant.language,
-        languageCode: null,
-        availableLanguages: frame.languages.map((item) => item.language),
-      });
+      for (const variant of variants) {
+        const norm = normalizeLanguageEntry("", variant.language);
+        streams.push({
+          url: variant.url,
+          type: "embed",
+          server: frame.server,
+          referer: page.url,
+          priority: 3,
+          isActive: !hlsTrackPool.length && variant === preferred,
+          language: norm.name,
+          languageCode: norm.code,
+          availableLanguages: frame.languages.map((item) => item.language),
+        });
+      }
     } else if (!frame.languages.length) {
       streams.push({
         url: frame.url,
@@ -739,11 +1082,15 @@ async function handleWatch(request, anilistId, audio, slug) {
       });
     }
   }
+
   return json({
     anilistId: Number(anilistId),
     episode: Number(episode.number),
     providerEpisode: episode.number,
     audio,
+    defaultLanguage,
+    availableLanguages,
+    streamsByLanguage,
     streams,
   });
 }
@@ -756,13 +1103,25 @@ export default {
         headers: {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "GET,HEAD,OPTIONS",
-          "Access-Control-Allow-Headers": "Range",
+          "Access-Control-Allow-Headers": "Range, Origin, Accept",
         },
       });
     }
     const url = new URL(request.url);
-    const streamMatch = url.pathname.match(/^\/stream\/animesalt\/([a-z0-9-]+)\/(sub|dub)\/?$/i);
+    const streamMatch = url.pathname.match(/^\/stream\/animesalt\/([^/]+)\/([^/]+)\/?$/i);
     if (streamMatch) return handleStream(request, streamMatch[1], streamMatch[2]);
+
+    const langMatch = url.pathname.match(/^\/api\/animesalt\/languages(?:\/(.+))?\/?$/i);
+    if (langMatch) {
+      try {
+        const epParam = langMatch[1] || url.searchParams.get("episodeId") || "";
+        const category = url.searchParams.get("category") || url.searchParams.get("audio") || "sub";
+        return json(await getLanguages(epParam, request.url, category));
+      } catch (error) {
+        return json({ success: false, error: error.message }, error.status ?? 500);
+      }
+    }
+
     const watchMatch = url.pathname.match(/^\/watch\/animesalt\/(\d+)\/(sub|dub)\/animesalt-([a-z0-9-]+)\/?$/i);
     try {
       if (watchMatch) return await handleWatch(request, watchMatch[1], watchMatch[2], watchMatch[3]);

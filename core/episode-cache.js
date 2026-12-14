@@ -42,11 +42,11 @@ function latestEpisodeFromResponse(data) {
 function hasCurrentProviders(data) {
   return data &&
     Object.prototype.hasOwnProperty.call(data, "anihq") &&
-    Object.prototype.hasOwnProperty.call(data, "reanime") &&
     Object.prototype.hasOwnProperty.call(data, "anikoto") &&
     Object.prototype.hasOwnProperty.call(data, "pahenime") &&
     Object.prototype.hasOwnProperty.call(data, "anipm") &&
     Object.prototype.hasOwnProperty.call(data, "animesalt") &&
+    !Object.prototype.hasOwnProperty.call(data, "reanime") &&
     !Object.prototype.hasOwnProperty.call(data, "animedunya") &&
     !Object.prototype.hasOwnProperty.call(data, "anizone") &&
     !Object.prototype.hasOwnProperty.call(data, "animenosub") &&
@@ -74,9 +74,9 @@ async function resolveShared(anilistId, freshMedia = false) {
 }
 
 async function clearProviderCache(anilistId, media) {
-  for (const p of ["pahe", "manga", "anihq", "reanime", "anikoto", "pahenime", "anipm", "animesalt"]) {
+  for (const p of ["pahe", "manga", "anihq", "anikoto", "pahenime", "anipm", "animesalt"]) {
     await delAsync(`epv:${p}:${anilistId}`);
-    if (p === "reanime" || p === "anikoto") {
+    if (p === "anikoto") {
       await delAsync(`epv:${p}:v2:${anilistId}`);
     }
     await delAsync(`epv:match2:${p}:${anilistId}`);
