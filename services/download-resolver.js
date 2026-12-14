@@ -198,7 +198,7 @@ async function resolveAnimesaltToken(anilistId, episodeToken) {
   if (!/^\d+(?:\.\d+)?$/.test(episodeToken)) return episodeToken;
   const epNum = Number(episodeToken);
   const data = await withTimeout(
-    () => getAnimesaltEpisodes(anilistId),
+    () => getAnimesaltEpisodes(anilistId, { skipAudioProbe: true }),
     PROVIDER_FETCH_TIMEOUT_MS,
     "AnimeSalt episodes lookup"
   );
@@ -362,6 +362,13 @@ async function resolveProviderDownloads(provider, anilistId, category, episodeTo
   let directStreams = streams.filter(
     (s) => s && s.type !== "embed" && typeof s.url === "string" && /^https?:\/\//i.test(s.url)
   );
+  if (provider === "animesalt" && directStreams.length > 1) {
+    const targetLang = (lang || watchData.defaultLanguage || "hin").toLowerCase();
+    const matched = directStreams.filter(
+      (s) => String(s.languageCode || "").toLowerCase() === targetLang || s.isActive
+    );
+    if (matched.length) directStreams = matched;
+  }
 
   // 3. If provider only returned embed URLs, attempt supported extractor resolution in parallel
   if (directStreams.length === 0) {

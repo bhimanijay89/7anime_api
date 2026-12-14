@@ -25,10 +25,25 @@ export const PROVIDER_PRIORITY = [
 /**
  * Resolves a stream from the local 7Anime watch endpoint for a given provider.
  */
-export async function resolveProviderStream(provider, anilistId, episode, audio, baseUrl = "http://localhost:4000") {
+export async function resolveProviderStream(provider, anilistId, episode, audio, baseUrl = "http://localhost:4000", lang = "") {
   try {
-    const watchUrl = `${baseUrl}/watch/${provider}/${anilistId}/${audio}/${provider}-${episode}`;
-    const res = await fetch(watchUrl, { signal: AbortSignal.timeout(45000) });
+    let watchPath = `/watch/${provider}/${anilistId}/${audio}/${provider}-${episode}`;
+    if (provider === "animesalt" && /^\d+(?:\.\d+)?$/.test(String(episode))) {
+      const epRes = await fetch(`${baseUrl}/episodes/animesalt/${anilistId}?map=false`, {
+        signal: AbortSignal.timeout(15000),
+      });
+      if (epRes.ok) {
+        const epJson = await epRes.json();
+        const list = epJson?.animesalt?.episodes?.[audio] ?? epJson?.animesalt?.episodes?.sub ?? [];
+        const match = list.find((item) => Number(item.number) === Number(episode));
+        if (match?.id) watchPath = match.id.startsWith("/") ? match.id : `/${match.id}`;
+      }
+    }
+    const watchObj = new URL(watchPath, baseUrl);
+    if (provider === "animesalt") {
+      watchObj.searchParams.set("lang", lang || "hin");
+    }
+    const res = await fetch(watchObj.toString(), { signal: AbortSignal.timeout(45000) });
     if (!res.ok) {
       console.warn(`[resolveProviderStream] ${provider} returned HTTP ${res.status}`);
       return null;
@@ -81,6 +96,7 @@ export async function resolveProviderStream(provider, anilistId, episode, audio,
 export async function generateEpisodeMp4(anilistId, episode, audio = "sub", options = {}) {
   const {
     preferredProvider = null,
+    lang = "",
     signal = null,
     baseUrl = "http://localhost:4000",
     onProgress = null
@@ -121,7 +137,7 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
     if (signal?.aborted) throw new Error("Download cancelled");
 
     console.log(`[DownloadService] Attempting provider: ${provider} (AniList: ${anilistId}, Ep: ${episode}, Audio: ${audio})...`);
-    const stream = await resolveProviderStream(provider, anilistId, episode, audio, baseUrl);
+    const stream = await resolveProviderStream(provider, anilistId, episode, audio, baseUrl, lang);
 
     if (!stream) {
       errors.push({ provider, reason: "No playable stream returned by provider" });

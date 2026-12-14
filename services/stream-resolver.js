@@ -11,11 +11,11 @@ import anihqHandler from "../providers/anihq.js";
 import anikotoHandler from "../providers/anikoto.js";
 import pahenimeHandler from "../providers/pahenime.js";
 import anipmHandler from "../providers/anipm.js";
-import animesaltHandler from "../providers/animesalt.js";
+import animesaltHandler, { getEpisodes as getAnimesaltEpisodes } from "../providers/animesalt.js";
 
 const WINNER_TTL = 4 * 24 * 60 * 60 * 1000; // 345,600s (4 days)
 const STEP_TIMEOUT_MS = 18_000;
-const SERVER2_TIMEOUT_MS = 10_000;
+const SERVER2_TIMEOUT_MS = 15_000;
 const winnerMemCache = new Map();
 const resolveInflight = new Map();
 
@@ -71,12 +71,17 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
   const handler = HANDLERS[provider];
   if (!handler) throw new Error(`Unknown provider: ${provider}`);
 
-  const epMap = await withTimeout(
-    () => buildFilteredEpisodesWithCache(anilistId, new Set([provider]), media, null),
-    stepTimeoutMs,
-    `${provider} episodes`
-  );
-  const pData = epMap?.[provider];
+  const pData = provider === "animesalt"
+    ? await withTimeout(
+        () => getAnimesaltEpisodes(anilistId, { media, skipAudioProbe: true }),
+        stepTimeoutMs,
+        `${provider} episodes`
+      )
+    : (await withTimeout(
+        () => buildFilteredEpisodesWithCache(anilistId, new Set([provider]), media, null),
+        stepTimeoutMs,
+        `${provider} episodes`
+      ))?.[provider];
   if (!pData || pData.error) {
     throw new Error(pData?.error || `${provider} returned no episode data`);
   }
@@ -116,6 +121,7 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
     subtitles: watchData.subtitles ?? active.subtitles ?? [],
     downloads: watchData.downloads ?? [],
     defaultLanguage: watchData.defaultLanguage ?? null,
+    defaultLanguageInfo: watchData.defaultLanguageInfo ?? null,
     availableLanguages: watchData.availableLanguages ?? null,
     streamsByLanguage: watchData.streamsByLanguage ?? null,
   };

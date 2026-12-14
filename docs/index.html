@@ -301,23 +301,58 @@
     </section>
 
     <section class="section" id="watch-animesalt">
-      <h2>AnimeSalt</h2>
+      <h2>AnimeSalt (Multi-Language)</h2>
       <div class="endpoint">
         <div class="endpoint-head">
           <span class="method-pill get">GET</span>
-          <span class="endpoint-path">/watch/animesalt/<span class="param">:id</span>/<span class="param">sub|dub</span>/animesalt-<span class="param">:episodeSlug</span></span>
-          <a class="try-btn" href="/watch/animesalt/16498/sub/animesalt-attack-on-titan-1x1" target="_blank">Try it ↗</a>
+          <span class="endpoint-path">/watch/animesalt/<span class="param">:id</span>/<span class="param">sub|dub</span>/animesalt-<span class="param">:episodeSlug</span>?lang=hin</span>
+          <a class="try-btn" href="/watch/animesalt/151807/sub/animesalt-solo-leveling-1x1" target="_blank">Try it ↗</a>
         </div>
         <div class="endpoint-body">
-          <p class="endpoint-desc">Returns available server embeds and Ravok HLS. Sub selects Japanese audio; dub exposes every available non-Japanese track, labeled by language.</p>
+          <p class="endpoint-desc">Defaults to <strong>Hindi (<code>hin</code>)</strong> whenever Hindi audio is available (falling back to <code>jpn</code> → <code>eng</code>), exposing <code>defaultLanguage</code>, <code>availableLanguages</code>, and <code>streamsByLanguage</code> on both the top-level response and the primary HLS stream for live <code>hls.js</code> audio switching.</p>
           <table class="params-table">
             <thead><tr><th>Parameter</th><th>Type</th><th>Description</th></tr></thead>
             <tbody>
               <tr><td class="param-name">:id</td><td class="param-type">integer</td><td class="param-desc">AniList media ID</td></tr>
-              <tr><td class="param-name">sub|dub</td><td class="param-type">string</td><td class="param-desc">Japanese audio or available non-Japanese tracks</td></tr>
-              <tr><td class="param-name">:episodeSlug</td><td class="param-type">string</td><td class="param-desc">Episode slug returned by the AnimeSalt episode list</td></tr>
+              <tr><td class="param-name">sub|dub</td><td class="param-type">string</td><td class="param-desc">Catalog audio route</td></tr>
+              <tr><td class="param-name">:episodeSlug</td><td class="param-type">string</td><td class="param-desc">Episode slug returned by AnimeSalt</td></tr>
+              <tr><td class="param-name">?lang</td><td class="param-type">string</td><td class="param-desc">Optional language code (<code>hin</code> default, <code>jpn</code>, <code>eng</code>, <code>tam</code>, <code>tel</code>)</td></tr>
             </tbody>
           </table>
+        </div>
+      </div>
+      <div class="endpoint">
+        <div class="endpoint-head">
+          <span class="method-pill get">GET</span>
+          <span class="endpoint-path">/stream/animesalt/<span class="param">:episodeSlug</span>/<span class="param">sub|dub</span>?lang=hin</span>
+          <a class="try-btn" href="/stream/animesalt/solo-leveling-1x1/sub?lang=hin" target="_blank">Try it ↗</a>
+        </div>
+        <div class="endpoint-body">
+          <p class="endpoint-desc">Serves a CORS-enabled multi-audio HLS master playlist with <code>DEFAULT=YES,AUTOSELECT=YES</code> on the selected track (<code>hin</code> by default).</p>
+        </div>
+      </div>
+      <div class="endpoint">
+        <div class="endpoint-head">
+          <span class="method-pill get">GET</span>
+          <span class="endpoint-path">/api/animesalt/languages/<span class="param">:episodeId</span></span>
+          <a class="try-btn" href="/api/animesalt/languages/animesalt-solo-leveling-1x1" target="_blank">Try it ↗</a>
+        </div>
+        <div class="endpoint-body">
+          <p class="endpoint-desc">Returns <code>defaultLanguage: "hin"</code>, <code>availableLanguages</code>, and <code>streamsByLanguage</code> for rendering language pills immediately.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="watch-auto">
+      <h2>Server 1 Auto Waterfall &amp; HLS Proxy</h2>
+      <div class="endpoint">
+        <div class="endpoint-head">
+          <span class="method-pill get">GET</span>
+          <span class="endpoint-path">/watch/auto/<span class="param">:anilistId</span>/<span class="param">sub|dub</span>/<span class="param">:episode</span></span>
+          <a class="try-btn" href="/watch/auto/151807/sub/1" target="_blank">Try it ↗</a>
+        </div>
+        <div class="endpoint-body">
+          <p class="endpoint-desc">Resolves Server 1 sequentially (<code>anipm</code> → <code>pahenime</code> → <code>anikoto</code> → <code>anihq</code>) and returns Server 2 (<code>animesalt</code> multi-language, defaulting to <code>hin</code>) plus <code>fallbackProviders</code> and <code>/proxy/hls</code> URLs.</p>
         </div>
       </div>
     </section>

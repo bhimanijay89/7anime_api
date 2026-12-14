@@ -76,6 +76,7 @@ async function handleDownload(req, res) {
     let episode = parsedUrl.searchParams.get("episode") || parsedUrl.searchParams.get("ep") || "1";
     let audio = parsedUrl.searchParams.get("audio") || "sub";
     let provider = parsedUrl.searchParams.get("provider");
+    const lang = parsedUrl.searchParams.get("lang") || (provider === "animesalt" ? "hin" : "");
     const streamUrl = parsedUrl.searchParams.get("url");
     let filename = parsedUrl.searchParams.get("filename");
     const referer = parsedUrl.searchParams.get("referer");
@@ -102,6 +103,7 @@ async function handleDownload(req, res) {
 
       const result = await generateEpisodeMp4(anilistId, episode, audio, {
         preferredProvider: provider,
+        lang,
         signal: abortController.signal,
         baseUrl: `http://localhost:${PORT}`
       });

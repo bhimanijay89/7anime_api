@@ -218,17 +218,17 @@ curl "http://localhost:4000/watch/auto/151807/sub/1"
   "server2": {
     "provider": "animesalt",
     "label": "Server 2 (Multi-Language)",
-    "defaultLanguage": { "name": "Japanese", "code": "jpn" },
+    "defaultLanguage": "hin",
     "availableLanguages": [
+      { "name": "Hindi", "code": "hin" },
       { "name": "Japanese", "code": "jpn" },
       { "name": "English", "code": "eng" },
       { "name": "Telugu", "code": "tel" },
-      { "name": "Tamil", "code": "tam" },
-      { "name": "Hindi", "code": "hin" }
+      { "name": "Tamil", "code": "tam" }
     ],
     "streamsByLanguage": {
-      "jpn": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=jpn",
-      "hin": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin"
+      "hin": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin",
+      "jpn": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=jpn"
     }
   }
 }
@@ -255,7 +255,7 @@ GET /watch/:provider/:anilistId/:category/:provider-:ep
 
 #### AnimeSalt Multi-Language Support (`hls.js` Audio Tracks + `?lang=`)
 
-For `AnimeSalt`, `GET /watch/animesalt/:anilistId/:category/animesalt-:slug` exposes `availableLanguages`, `defaultLanguage`, and `streamsByLanguage` at **both** the top level and on the primary `type: "hls"` stream object. Optional `?lang=hin|jpn|eng|tam|tel` selects the initial audio track.
+For `AnimeSalt`, `GET /watch/animesalt/:anilistId/:category/animesalt-:slug` defaults to **Hindi (`hin`)** whenever Hindi audio is available (falling back to `jpn` → `eng` otherwise) and exposes `availableLanguages`, `defaultLanguage`, and `streamsByLanguage` at **both** the top level and on the primary `type: "hls"` stream object. Optional `?lang=hin|jpn|eng|tam|tel` overrides the initial audio track.
 
 ```bash
 curl "http://localhost:4000/watch/animesalt/151807/sub/animesalt-solo-leveling-1x1"
@@ -267,45 +267,45 @@ curl "http://localhost:4000/watch/animesalt/151807/sub/animesalt-solo-leveling-1
   "episode": 1,
   "providerEpisode": 1,
   "audio": "sub",
-  "defaultLanguage": { "name": "Japanese", "code": "jpn" },
+  "defaultLanguage": "hin",
   "availableLanguages": [
+    { "name": "Hindi", "code": "hin" },
     { "name": "Japanese", "code": "jpn" },
     { "name": "English", "code": "eng" },
     { "name": "Telugu", "code": "tel" },
-    { "name": "Tamil", "code": "tam" },
-    { "name": "Hindi", "code": "hin" }
+    { "name": "Tamil", "code": "tam" }
   ],
   "streamsByLanguage": {
+    "hin": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin",
     "jpn": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=jpn",
     "eng": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=eng",
     "tel": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=tel",
-    "tam": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=tam",
-    "hin": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin"
+    "tam": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=tam"
   },
   "streams": [
     {
-      "url": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=jpn",
+      "url": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin",
       "type": "hls",
       "server": "Ravok",
       "referer": "http://localhost:4000/",
       "priority": 5,
       "isActive": true,
-      "language": "Japanese",
-      "languageCode": "jpn",
-      "defaultLanguage": { "name": "Japanese", "code": "jpn" },
+      "language": "Hindi",
+      "languageCode": "hin",
+      "defaultLanguage": "hin",
       "availableLanguages": [
+        { "name": "Hindi", "code": "hin" },
         { "name": "Japanese", "code": "jpn" },
         { "name": "English", "code": "eng" },
         { "name": "Telugu", "code": "tel" },
-        { "name": "Tamil", "code": "tam" },
-        { "name": "Hindi", "code": "hin" }
+        { "name": "Tamil", "code": "tam" }
       ],
       "streamsByLanguage": {
+        "hin": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin",
         "jpn": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=jpn",
         "eng": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=eng",
         "tel": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=tel",
-        "tam": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=tam",
-        "hin": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin"
+        "tam": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=tam"
       }
     }
   ]
