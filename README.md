@@ -71,6 +71,9 @@ curl "http://localhost:4000/api-info"
     "/map/:anilistId",
     "/episodes/:anilistId",
     "/episodes/:provider[/:provider...]/:anilistId?map=true|false",
+    "/watch/auto/:anilistId/sub|dub/:episode",
+    "/api/stream/resolve?anilistId=...&episode=...&category=sub|dub",
+    "/proxy/hls?url=...&ref=...",
     "/api/animesalt/languages/:episodeId",
     "/api/:provider/download?episodeId=...&server=...&category=sub|dub",
     "/api/download?episodeId=...&provider=...&category=sub|dub",
@@ -178,7 +181,73 @@ curl "http://localhost:4000/episodes/animesalt/pahenime/151807?map=false"
 
 ---
 
-### 4. Watch & Multi-Language HLS Streams
+### 4. Server 1 (Sequential Waterfall + Auto-Failover), Server 2 (`AnimeSalt` Multi-Language) & Universal HLS Proxy
+
+#### Unified Two-Server Auto-Resolution
+
+```
+GET /watch/auto/:anilistId/:category/:episode
+GET /api/stream/resolve?anilistId=...&episode=...&category=sub|dub&exclude=...&server=1|2&lang=...
+```
+
+- **Server 1 (Sequential Waterfall):** Checks `anipm` → `pahenime` → `anikoto` → `anihq` strictly **one-by-one** and stops immediately on the first working playable stream (leaving remaining providers untouched to avoid rate-limits and `20,000ms` stalls). Caches the winning provider per `(anilistId, category)` for `345,600s` (4 days) and returns `fallbackProviders` for automatic `6.5s` stall watchdog failover in `/preview` and `/player`.
+- **Server 2 (`AnimeSalt` Multi-Language):** Always exposed as a dedicated multi-language server with `availableLanguages`, `defaultLanguage`, and `streamsByLanguage` (`hin`, `jpn`, `eng`, `tam`, `tel`) and also serves as the final fallback if all Server 1 providers fail.
+
+```bash
+curl "http://localhost:4000/watch/auto/151807/sub/1"
+```
+
+```json
+{
+  "success": true,
+  "anilistId": 151807,
+  "episode": 1,
+  "category": "sub",
+  "title": "Solo Leveling",
+  "server1": {
+    "provider": "anipm",
+    "cachedWinner": false,
+    "stream": {
+      "url": "https://media.settlar.io/...",
+      "proxiedUrl": "http://localhost:4000/proxy/hls?url=...",
+      "type": "hls",
+      "server": "Ani.pm"
+    },
+    "fallbackProviders": ["pahenime", "anikoto", "anihq"]
+  },
+  "server2": {
+    "provider": "animesalt",
+    "label": "Server 2 (Multi-Language)",
+    "defaultLanguage": { "name": "Japanese", "code": "jpn" },
+    "availableLanguages": [
+      { "name": "Japanese", "code": "jpn" },
+      { "name": "English", "code": "eng" },
+      { "name": "Telugu", "code": "tel" },
+      { "name": "Tamil", "code": "tam" },
+      { "name": "Hindi", "code": "hin" }
+    ],
+    "streamsByLanguage": {
+      "jpn": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=jpn",
+      "hin": "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin"
+    }
+  }
+}
+```
+
+#### Universal HLS Proxy Rewriter
+
+```
+GET /proxy/hls?url=<encodedUpstreamM3u8>&ref=<encodedReferer>
+```
+Rewrites master `.m3u8` playlists, nested sub-playlists (`720p/video.m3u8`, audio renditions), `#EXT-X-KEY` / `#EXT-X-MAP` URIs, and `.ts`/`.m4s` segments with upstream `Referer`, `Origin`, and `User-Agent` headers, forcing `Access-Control-Allow-Origin: *` and `Content-Type: application/vnd.apple.mpegurl`. Automatically decodes double-encoded URLs (`%253A` → `:`) and blocks non-media web assets.
+
+```bash
+curl "http://localhost:4000/proxy/hls?url=https%3A%2F%2Fexample.com%2Fmaster.m3u8&ref=https%3A%2F%2Fexample.com%2F"
+```
+
+---
+
+### 5. Watch & Multi-Language HLS Streams
 
 ```
 GET /watch/:provider/:anilistId/:category/:provider-:ep
@@ -299,7 +368,7 @@ Automatically strips PaheAnime image headers from upstream playlists and fMP4 se
 
 ---
 
-### 5. Episode `/download` Endpoints
+### 6. Episode `/download` Endpoints
 
 Resolve direct downloadable video links and quality variants (`1080p`, `720p`, `480p`, `360p`, `sub`/`dub`) with required upstream headers and suggested MP4 filenames (`{AnimeTitle}-EP{Number}-{Quality}.mp4`).
 

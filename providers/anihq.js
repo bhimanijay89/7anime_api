@@ -12,7 +12,8 @@ import {
   titleScore,
 } from "../core/new-provider-utils.js";
 import { findVideoExtractor } from "../extractors/index.js";
-import { get, set, isFresh, SHOW_IDENTITY_TTL } from "../core/smartcache.js";
+import { fetchWithRetry } from "../core/http.js";
+import { getAsync, setAsync, isFresh, SHOW_IDENTITY_TTL } from "../core/smartcache.js";
 
 const SITE = "https://anihq.cc";
 const REST = `${SITE}/wp-json/wp/v2`;
@@ -34,7 +35,7 @@ function removeAudioLabel(value) {
 }
 
 async function fetchHtml(url, referer = `${SITE}/`) {
-  const response = await fetch(url, {
+  const response = await fetchWithRetry(url, {
     headers: {
       "User-Agent": UA,
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -42,7 +43,7 @@ async function fetchHtml(url, referer = `${SITE}/`) {
       Referer: referer,
     },
     redirect: "follow",
-  });
+  }, 6000, 1);
   const raw = await response.text();
   if (!response.ok) {
     const error = new Error(`AniHQ HTTP ${response.status}: ${url}`);
@@ -112,14 +113,14 @@ async function search(query, retry = true) {
   const nonce = await getSearchNonce();
   const endpoint = new URL("/wp-admin/admin-ajax.php", SITE);
   endpoint.search = new URLSearchParams({ action: "instant_search", query, nonce });
-  const response = await fetch(endpoint, {
+  const response = await fetchWithRetry(endpoint, {
     headers: {
       "User-Agent": UA,
       Accept: "application/json, text/plain, */*",
       Referer: `${SITE}/`,
       "X-Requested-With": "XMLHttpRequest",
     },
-  });
+  }, 6000, 1);
   const raw = await response.text();
   if ((response.status === 401 || response.status === 403) && retry) {
     await getSearchNonce(true);
@@ -151,24 +152,58 @@ function scoreCandidate(candidate, media, allTitles) {
 }
 
 async function fetchAnimePost(candidate) {
-  const showUrl = candidate.url || `${SITE}/anime-show/${candidate.slug}/`;
-  try {
-    const { html } = await fetchHtml(showUrl);
-    const idMatch = html.match(/data-post-id=["'](\d+)["']/i) ||
-                    html.match(/\bpostid-(\d+)\b/i) ||
-                    html.match(/["']post_id["']\s*:\s*["']?(\d+)["']?/i);
-    if (!idMatch) return null;
-    const title = html.match(/<title>([^<]*)<\/title>/i)?.[1] || "";
-    const hasSub = candidate.audio === "sub" || /sub/i.test(title) || /subbed/i.test(html);
-    const hasDub = candidate.audio === "dub" || /dub/i.test(title) || /dubbed/i.test(html);
-    return {
-      id: String(idMatch[1]),
-      hasSub: hasSub || !hasDub,
-      hasDub: hasDub,
-    };
-  } catch {
-    return null;
+  const endpoint = new URL(`${REST}/anime`);
+  endpoint.search = new URLSearchParams({ slug: candidate.baseSlug });
+  const response = await fetchWithRetry(endpoint, {
+    headers: {
+      "User-Agent": UA,
+      Accept: "application/json",
+      Referer: `${SITE}/`,
+    },
+  }, 6000, 1);
+  const raw = await response.text();
+  if (!response.ok && ![401, 403].includes(response.status)) {
+    const error = new Error(`AniHQ anime lookup HTTP ${response.status}: ${candidate.url}`);
+    error.status = response.status;
+    error.rawBody = raw.slice(0, 1200);
+    throw error;
   }
+
+  if (response.ok) {
+    let posts;
+    try {
+      posts = JSON.parse(raw);
+    } catch {}
+    const post = Array.isArray(posts) ? posts.find((item) => item?.slug === candidate.baseSlug) : null;
+    if (post?.id) {
+      const classes = new Set(Array.isArray(post.class_list) ? post.class_list : []);
+      return {
+        id: String(post.id),
+        hasSub: classes.has("anime_attribute-sub"),
+        hasDub: classes.has("anime_attribute-dub"),
+      };
+    }
+  }
+
+  const { html } = await fetchHtml(candidate.url);
+  return parseAnimePostPage(candidate, html);
+}
+
+export function parseAnimePostPage(candidate, html) {
+  const bodyAttributes = String(html).match(/<body\b([^>]*)>/i)?.[1] ?? "";
+  const bodyClasses = attr(bodyAttributes, "class") ?? "";
+  const postId = bodyClasses.match(/\bpostid-(\d+)\b/)?.[1] ??
+    String(html).match(/\bdata-post-id=["'](\d+)["']/i)?.[1];
+  if (!postId) return null;
+
+  const hasSubMarker = /anime_attribute-sub|English\s+Sub(?:bed)?/i.test(html);
+  const hasDubMarker = /anime_attribute-dub|English\s+Dub(?:bed)?/i.test(html);
+  const hasAudioMarkers = hasSubMarker || hasDubMarker;
+  return {
+    id: postId,
+    hasSub: hasAudioMarkers ? hasSubMarker : candidate.audio !== "dub",
+    hasDub: hasAudioMarkers ? hasDubMarker : candidate.audio !== "sub",
+  };
 }
 
 async function fetchEpisodePage(candidate, seasonId, page) {
@@ -179,14 +214,14 @@ async function fetchEpisodePage(candidate, seasonId, page) {
     page: String(page),
     order: "desc",
   });
-  const response = await fetch(endpoint, {
+  const response = await fetchWithRetry(endpoint, {
     headers: {
       "User-Agent": UA,
       Accept: "application/json, text/plain, */*",
       Referer: candidate.url,
       "X-Requested-With": "XMLHttpRequest",
     },
-  });
+  }, 6000, 1);
   const raw = await response.text();
   if (!response.ok) throw new Error(`AniHQ episode list HTTP ${response.status}: ${candidate.url}`);
   let result;
@@ -225,15 +260,16 @@ function mapEpisodeRows(rows, candidate) {
 async function fetchEpisodes(candidate, animeId) {
   const first = await fetchEpisodePage(candidate, animeId, 1);
   const maxPages = Number(first.max_episodes_page);
-  if (!Number.isInteger(maxPages) || maxPages < 0 || maxPages > 100) {
+  if (!Number.isInteger(maxPages) || maxPages < 0 || maxPages > 150) {
     throw new Error(`AniHQ episode page count is invalid: ${candidate.url}`);
   }
   const episodes = mapEpisodeRows(first.episodes, candidate);
-  for (let start = 2; start <= Math.max(1, maxPages); start += 4) {
-    const pages = Array.from({ length: Math.min(4, Math.max(1, maxPages) - start + 1) }, (_, index) => start + index);
-    const results = await Promise.all(pages.map((page) => fetchEpisodePage(candidate, animeId, page)));
-    for (const result of results) {
-      for (const [number, episode] of mapEpisodeRows(result.episodes, candidate)) episodes.set(number, episode);
+  for (let start = 2; start <= Math.max(1, maxPages); start += 20) {
+    const pages = Array.from({ length: Math.min(20, Math.max(1, maxPages) - start + 1) }, (_, index) => start + index);
+    const settled = await Promise.allSettled(pages.map((page) => fetchEpisodePage(candidate, animeId, page)));
+    for (const res of settled) {
+      if (res.status !== "fulfilled") continue;
+      for (const [number, episode] of mapEpisodeRows(res.value.episodes, candidate)) episodes.set(number, episode);
     }
   }
   return [...episodes.values()].sort((left, right) => left.number - right.number);
@@ -255,9 +291,19 @@ async function inspectAudioVariant(audio, candidates) {
   const ranked = candidates
     .filter((candidate) => !candidate.audio || candidate.audio === audio)
     .sort((left, right) => right.score - left.score || right.identity - left.identity)
-    .slice(0, 6);
+    .slice(0, 4);
   if (!ranked.length) return null;
-  const inspected = (await Promise.all(ranked.map(inspectCandidate))).filter(Boolean)
+
+  // Fast path: when top candidate is a near-exact match and clearly ahead of #2, inspect it alone first
+  if (ranked[0].score >= 0.9 && (!ranked[1] || ranked[0].score - ranked[1].score >= 0.06 || ranked[0].baseSlug === ranked[1].baseSlug)) {
+    const first = await inspectCandidate(ranked[0]);
+    if (first && first.audioCapabilities[audio]) return first;
+  }
+
+  const settled = await Promise.allSettled(ranked.map(inspectCandidate));
+  const inspected = settled
+    .filter((r) => r.status === "fulfilled" && r.value)
+    .map((r) => r.value)
     .filter((candidate) => candidate.audioCapabilities[audio])
     .sort((left, right) => right.score - left.score || right.episodes.length - left.episodes.length);
   const selected = inspected[0];
@@ -266,10 +312,18 @@ async function inspectAudioVariant(audio, candidates) {
   return selected;
 }
 
+const anihqMemCache = new Map();
+
 async function resolveSeries(anilistId, ctx = {}) {
   const cacheKey = `np:anihq:v3:${anilistId}`;
-  const cached = get(cacheKey);
-  if (isFresh(cached)) return cached.data;
+  const mem = anihqMemCache.get(cacheKey);
+  if (mem && mem.expiresAt > Date.now()) return mem.data;
+
+  const cached = await getAsync(cacheKey);
+  if (isFresh(cached)) {
+    anihqMemCache.set(cacheKey, { data: cached.data, expiresAt: Date.now() + SHOW_IDENTITY_TTL });
+    return cached.data;
+  }
 
   const media = ctx.media ?? await getMedia(anilistId);
   const primaryTitles = [media?.title?.english, media?.title?.romaji, media?.title?.native].filter(Boolean);
@@ -294,6 +348,11 @@ async function resolveSeries(anilistId, ctx = {}) {
         if (scored && !candidates.has(candidate.slug)) candidates.set(candidate.slug, scored);
       }
     }
+    const vals = [...candidates.values()];
+    if (vals.some((c) => (!c.audio || c.audio === "sub") && c.score >= 0.92)
+      && vals.some((c) => (!c.audio || c.audio === "dub") && c.score >= 0.92)) {
+      break;
+    }
   }
 
   const ranked = [...candidates.values()];
@@ -310,7 +369,8 @@ async function resolveSeries(anilistId, ctx = {}) {
     title: media.title?.english ?? media.title?.romaji ?? media.title?.native ?? null,
     variants: { sub, dub },
   };
-  set(cacheKey, data, SHOW_IDENTITY_TTL);
+  anihqMemCache.set(cacheKey, { data, expiresAt: Date.now() + SHOW_IDENTITY_TTL });
+  await setAsync(cacheKey, data, SHOW_IDENTITY_TTL);
   return data;
 }
 

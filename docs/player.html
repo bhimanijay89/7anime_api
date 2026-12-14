@@ -530,9 +530,17 @@
     <div class="player-status-bar">
       <div class="now-playing">
         <span class="badge" id="playerBadge">HLS Player</span>
-        <span id="playerTitle">Select a stream below or click "Scan & Test All Providers"</span>
+        <span id="playerTitle">Select a stream below or click "Play Server 1 (Auto)"</span>
       </div>
       <div class="stream-url-display" id="playerStreamUrl">No stream loaded</div>
+    </div>
+    <div id="serverSwitchBar" style="padding: 10px 18px; border-top: 1px solid var(--border); background: rgba(255,255,255,0.015); display: none; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;">
+      <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        <button class="preset-btn" id="btnServer1" onclick="switchToServer(1)">⚡ Server 1 (Auto Waterfall)</button>
+        <button class="preset-btn" id="btnServer2" onclick="switchToServer(2)">🌐 Server 2 (AnimeSalt Multi-Lang)</button>
+        <span id="watchdogStatus" style="font-size:12px; color:var(--muted);"></span>
+      </div>
+      <div id="langPillsBar" style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;"></div>
     </div>
   </div>
 
@@ -543,6 +551,7 @@
       <div class="preset-pills" style="margin-top:6px;">
         <button class="preset-btn" onclick="selectPreset(151807, 'Solo Leveling')">Solo Leveling (151807)</button>
         <button class="preset-btn" onclick="selectPreset(21, 'One Piece')">One Piece (21)</button>
+        <button class="preset-btn" onclick="selectPreset(20, 'Naruto')">Naruto (20)</button>
         <button class="preset-btn" onclick="selectPreset(113415, 'Jujutsu Kaisen')">Jujutsu Kaisen (113415)</button>
         <button class="preset-btn" onclick="selectPreset(101922, 'Demon Slayer')">Demon Slayer (101922)</button>
         <button class="preset-btn" onclick="selectPreset(16498, 'Attack on Titan')">Attack on Titan (16498)</button>
@@ -567,8 +576,11 @@
           <option value="dub">Dubbed (Dub)</option>
         </select>
       </div>
-      <button class="btn-main" id="scanBtn" onclick="scanAllProviders()">
-        <span>⚡ Scan & Test All 12 Providers</span>
+      <button class="btn-main" id="autoPlayBtn" onclick="playAutoWaterfall()">
+        <span>▶ Play Server 1 (Auto)</span>
+      </button>
+      <button class="btn-main" style="background: linear-gradient(135deg, #0ea5e9, #6366f1);" id="scanBtn" onclick="scanAllProviders()">
+        <span>⚡ Scan 5 Providers</span>
       </button>
       <button class="dl-btn" style="padding: 11px 18px; border-radius: 8px; font-size: 13px;" onclick="triggerAutoDownload()">
         <span>⬇️ Download Episode MP4</span>
@@ -602,7 +614,7 @@
       <tbody id="resultsBody">
         <tr>
           <td colspan="5" style="text-align:center; padding: 32px; color:var(--muted);">
-            Click <strong>"⚡ Scan & Test All 12 Providers"</strong> to discover and test active .m3u8 HLS, MP4, and embed video streams.
+            Click <strong>"▶ Play Server 1 (Auto)"</strong> for instant sequential playback with auto failover, or <strong>"⚡ Scan 5 Providers"</strong> to inspect all sources.
           </td>
         </tr>
       </tbody>
@@ -640,18 +652,248 @@
   ];
 
   let currentHls = null;
+  let stallTimer = null;
+  let autoPlayState = null;
+  const STALL_WATCHDOG_MS = 6500;
   const video = document.getElementById("videoElement");
   const iframe = document.getElementById("embedFrame");
   const playerBadge = document.getElementById("playerBadge");
   const playerTitle = document.getElementById("playerTitle");
   const playerStreamUrl = document.getElementById("playerStreamUrl");
+  const watchdogStatus = document.getElementById("watchdogStatus");
+  const langPillsBar = document.getElementById("langPillsBar");
+
+  function normalizePlayableUrl(rawUrl) {
+    let value = String(rawUrl || "").trim();
+    if (!value) return "";
+    for (let i = 0; i < 3; i++) {
+      if (/^https?:\/\//i.test(value) && !/^https?%25/i.test(value)) break;
+      if (!/%[0-9a-f]{2}/i.test(value)) break;
+      try {
+        const decoded = decodeURIComponent(value);
+        if (decoded === value) break;
+        value = decoded.trim();
+      } catch {
+        break;
+      }
+    }
+    value = value.replace(/^\/+(?=https?(?::|%3A))/i, "");
+    if (/^https?%3A/i.test(value)) {
+      try { value = decodeURIComponent(value); } catch {}
+    }
+    return value;
+  }
+
+  function toBrowserPlayableUrl(rawUrl, referer = "") {
+    const clean = normalizePlayableUrl(rawUrl);
+    if (!clean) return "";
+    if (clean.startsWith("/stream/") || clean.startsWith("/proxy/hls")
+      || clean.includes(`${location.origin}/stream/`) || clean.includes(`${location.origin}/proxy/hls`)) {
+      return clean;
+    }
+    if (/\.m3u8(?:$|\?)/i.test(clean)) {
+      const p = new URL("/proxy/hls", location.origin);
+      p.searchParams.set("url", clean);
+      if (referer) p.searchParams.set("ref", normalizePlayableUrl(referer));
+      return p.href;
+    }
+    return clean;
+  }
+
+  function clearStallWatchdog() {
+    if (stallTimer) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
+  }
+
+  function armStallWatchdog(reasonLabel = "loading") {
+    clearStallWatchdog();
+    if (!autoPlayState || autoPlayState.activeServer !== 1) return;
+    watchdogStatus.innerText = `Watchdog active (6.5s) — ${reasonLabel}`;
+    stallTimer = setTimeout(() => {
+      triggerServer1Failover(`Stalled > 6.5s (${reasonLabel})`);
+    }, STALL_WATCHDOG_MS);
+  }
+
+  video.addEventListener("playing", () => {
+    clearStallWatchdog();
+    if (autoPlayState) watchdogStatus.innerText = `Playing via Server ${autoPlayState.activeServer}`;
+  });
+  video.addEventListener("canplay", () => {
+    if (!video.paused) clearStallWatchdog();
+  });
+  video.addEventListener("waiting", () => {
+    if (autoPlayState && autoPlayState.activeServer === 1) armStallWatchdog("buffering");
+  });
+  video.addEventListener("stalled", () => {
+    if (autoPlayState && autoPlayState.activeServer === 1) armStallWatchdog("network stall");
+  });
 
   function selectPreset(id, title) {
     document.getElementById("anilistId").value = id;
-    playerTitle.innerText = `Selected ${title} (ID: ${id}) — Click "Scan & Test All 12 Providers"`;
+    playerTitle.innerText = `Selected ${title} (ID: ${id}) — Click "Play Server 1 (Auto)" or "Scan 5 Providers"`;
   }
 
-  function playStream(url, type, title, subtitles = []) {
+  function renderLanguagePills(server2) {
+    const langs = server2?.availableLanguages || [];
+    if (!langs.length) {
+      langPillsBar.innerHTML = "";
+      return;
+    }
+    const activeCode = autoPlayState?.activeLangCode || server2?.defaultLanguage?.code || langs[0]?.code;
+    langPillsBar.innerHTML = `<span style="font-size:12px; color:var(--muted);">Languages:</span>` + langs.map((l) => {
+      const isActive = l.code === activeCode;
+      return `<button class="preset-btn" style="${isActive ? "border-color:var(--accent); color:var(--accent); background:rgba(129,140,248,0.18);" : ""}" onclick="selectServer2Language('${l.code}')">${escapeHtml(l.name)}</button>`;
+    }).join("");
+  }
+
+  function selectServer2Language(code) {
+    if (!autoPlayState?.server2) return;
+    autoPlayState.activeLangCode = code;
+    renderLanguagePills(autoPlayState.server2);
+
+    if (autoPlayState.activeServer === 2 && currentHls && Array.isArray(currentHls.audioTracks) && currentHls.audioTracks.length) {
+      const idx = currentHls.audioTracks.findIndex(
+        (t) => String(t.lang || "").toLowerCase() === code.toLowerCase()
+          || String(t.name || "").toLowerCase().includes(code.toLowerCase())
+      );
+      if (idx >= 0) {
+        currentHls.audioTrack = idx;
+        watchdogStatus.innerText = `Switched HLS audio track → ${currentHls.audioTracks[idx].name || code}`;
+        return;
+      }
+    }
+
+    autoPlayState.activeServer = 2;
+    const url = autoPlayState.server2.streamsByLanguage?.[code] || autoPlayState.server2.stream?.url;
+    if (url) {
+      playStream(url, "hls", `Server 2 (AnimeSalt • ${code.toUpperCase()})`, autoPlayState.server2.subtitles || []);
+    }
+  }
+
+  async function triggerServer1Failover(reason) {
+    clearStallWatchdog();
+    if (!autoPlayState || autoPlayState.failoverInFlight || autoPlayState.activeServer !== 1) return;
+    const failedProv = autoPlayState.currentProvider;
+    if (failedProv && !autoPlayState.excluded.includes(failedProv)) {
+      autoPlayState.excluded.push(failedProv);
+    }
+
+    if (!autoPlayState.fallbackProviders?.length) {
+      if (autoPlayState.server2?.stream) {
+        watchdogStatus.innerText = `${reason} — failing over to Server 2 (AnimeSalt)`;
+        switchToServer(2);
+      } else {
+        watchdogStatus.innerText = `${reason} — no remaining Server 1 fallbacks`;
+      }
+      return;
+    }
+
+    autoPlayState.failoverInFlight = true;
+    watchdogStatus.innerText = `${reason} (${failedProv}) — switching to next Server 1 provider...`;
+
+    try {
+      const params = new URLSearchParams({
+        anilistId: autoPlayState.anilistId,
+        episode: autoPlayState.ep,
+        category: autoPlayState.audio,
+        server: "1",
+        exclude: autoPlayState.excluded.join(","),
+      });
+      const res = await fetch(`/api/stream/resolve?${params.toString()}`);
+      const data = await res.json();
+      if (!res.ok || !data?.server1?.stream) {
+        if (autoPlayState.server2?.stream) {
+          switchToServer(2);
+        } else {
+          watchdogStatus.innerText = "All Server 1 providers failed";
+        }
+        return;
+      }
+      autoPlayState.server1 = data.server1;
+      autoPlayState.currentProvider = data.server1.provider;
+      autoPlayState.fallbackProviders = data.server1.fallbackProviders || [];
+      const s = data.server1.stream;
+      const playUrl = s.proxiedUrl || toBrowserPlayableUrl(s.url, s.referer || "");
+      playStream(playUrl, s.type || "hls", `Server 1 Failover (${data.server1.provider}) — Ep ${autoPlayState.ep}`, data.server1.subtitles || []);
+      armStallWatchdog(`failover → ${data.server1.provider}`);
+    } catch (e) {
+      watchdogStatus.innerText = `Failover error: ${e.message}`;
+    } finally {
+      if (autoPlayState) autoPlayState.failoverInFlight = false;
+    }
+  }
+
+  function switchToServer(num) {
+    if (!autoPlayState) return;
+    clearStallWatchdog();
+    autoPlayState.activeServer = num;
+    if (num === 1 && autoPlayState.server1?.stream) {
+      const s = autoPlayState.server1.stream;
+      const playUrl = s.proxiedUrl || toBrowserPlayableUrl(s.url, s.referer || "");
+      playStream(playUrl, s.type || "hls", `Server 1 (${autoPlayState.server1.provider}) — Ep ${autoPlayState.ep}`, autoPlayState.server1.subtitles || []);
+      armStallWatchdog(`Server 1: ${autoPlayState.server1.provider}`);
+    } else if (num === 2 && autoPlayState.server2?.stream) {
+      const s2 = autoPlayState.server2;
+      const code = autoPlayState.activeLangCode || s2.defaultLanguage?.code;
+      const url = (code && s2.streamsByLanguage?.[code]) || s2.stream.proxiedUrl || s2.stream.url;
+      playStream(url, "hls", `Server 2 (AnimeSalt Multi-Lang) — Ep ${autoPlayState.ep}`, s2.subtitles || []);
+      watchdogStatus.innerText = `Playing Server 2 (AnimeSalt)`;
+    }
+  }
+
+  async function playAutoWaterfall() {
+    const id = document.getElementById("anilistId").value.trim();
+    const ep = document.getElementById("epNum").value.trim() || "1";
+    const audio = document.getElementById("audioSelect").value || "sub";
+    if (!id) return alert("Please enter an AniList ID");
+
+    const btn = document.getElementById("autoPlayBtn");
+    btn.disabled = true;
+    playerTitle.innerText = `Resolving Server 1 Waterfall + Server 2 for AniList ${id} Ep ${ep}...`;
+    watchdogStatus.innerText = "Checking Server 1 providers sequentially...";
+
+    try {
+      const res = await fetch(`/watch/auto/${encodeURIComponent(id)}/${encodeURIComponent(audio)}/${encodeURIComponent(ep)}`);
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        watchdogStatus.innerText = data?.error || `HTTP ${res.status}`;
+        return;
+      }
+      autoPlayState = {
+        anilistId: id,
+        ep,
+        audio,
+        activeServer: 1,
+        server1: data.server1,
+        server2: data.server2,
+        currentProvider: data.server1?.provider || null,
+        fallbackProviders: data.server1?.fallbackProviders || [],
+        excluded: [],
+        activeLangCode: data.server2?.defaultLanguage?.code || null,
+        failoverInFlight: false,
+      };
+      renderLanguagePills(data.server2);
+      document.getElementById("serverSwitchBar").style.display = "flex";
+
+      if (data.server1?.stream) {
+        const s = data.server1.stream;
+        const playUrl = s.proxiedUrl || toBrowserPlayableUrl(s.url, s.referer || "");
+        playStream(playUrl, s.type || "hls", `Server 1 (${data.server1.provider}) — Ep ${ep} (${audio})`, data.server1.subtitles || []);
+        armStallWatchdog(`Server 1: ${data.server1.provider}`);
+      } else if (data.server2?.stream) {
+        switchToServer(2);
+      }
+    } catch (e) {
+      watchdogStatus.innerText = `Error: ${e.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function playStream(rawUrl, type, title, subtitles = []) {
+    const url = normalizePlayableUrl(rawUrl);
     playerTitle.innerText = title;
     playerStreamUrl.innerText = url;
 
@@ -709,7 +951,11 @@
         currentHls.on(Hls.Events.ERROR, (event, data) => {
           if (data.fatal) {
             console.warn("HLS.js fatal error:", data);
-            playerStreamUrl.innerText = `${url} (Playback note: Browser CORS may block this CDN. Try in VLC or use Embed server)`;
+            if (autoPlayState && autoPlayState.activeServer === 1) {
+              triggerServer1Failover(`HLS fatal ${data.type || "error"}`);
+            } else {
+              playerStreamUrl.innerText = `${url} (Playback error: ${data.details || data.type})`;
+            }
           }
         });
       } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
@@ -729,9 +975,12 @@
   }
 
   function playManualStream() {
-    const url = document.getElementById("manualUrl").value.trim();
-    if (!url) return alert("Please enter a stream URL");
-    const isHls = url.includes(".m3u8");
+    autoPlayState = null;
+    clearStallWatchdog();
+    const raw = document.getElementById("manualUrl").value.trim();
+    if (!raw) return alert("Please enter a stream URL");
+    const url = toBrowserPlayableUrl(raw);
+    const isHls = url.includes(".m3u8") || url.includes("/proxy/hls") || url.includes("/stream/");
     playStream(url, isHls ? "hls" : "mp4", "Custom Stream");
   }
 
@@ -792,7 +1041,7 @@
     if (!id) return alert("Please enter an AniList ID");
 
     btn.disabled = true;
-    scanStatus.innerText = "Scanning all 12 providers concurrently...";
+    scanStatus.innerText = "Scanning 5 active providers...";
     tbody.innerHTML = PROVIDERS.map(p => `
       <tr id="row-${p}">
         <td><strong>${p}</strong></td>
@@ -832,7 +1081,9 @@
           ep,
           audio,
           type,
-          streamUrl,
+          streamUrl: normalizePlayableUrl(streamUrl),
+          playableUrl: type === "embed" ? normalizePlayableUrl(streamUrl) : toBrowserPlayableUrl(streamUrl, primary.referer || ""),
+          subtitles: res.subtitles || [],
           streams: res.streams,
           downloads: res.downloads || [],
           serverName
@@ -845,13 +1096,13 @@
           <td>${serverName} (${res.streams.length} stream${res.streams.length > 1 ? 's' : ''})</td>
           <td>
             <div class="action-links">
-              <button class="play-btn" onclick='playStream("${encodeURI(streamUrl)}", "${type}", "${p} - Episode ${ep} (${audio})", ${JSON.stringify(res.subtitles || [])})'>
+              <button class="play-btn" onclick="playScannedProvider('${p}')">
                 ▶️ Play
               </button>
-              <button class="dl-btn" onclick='openDownloadModal("${p}")'>
+              <button class="dl-btn" onclick="openDownloadModal('${p}')">
                 ⬇️ Download
               </button>
-              <button class="icon-link" onclick='copyToClipboard("${encodeURI(streamUrl)}")'>
+              <button class="icon-link" onclick="copyScannedUrl('${p}')">
                 📋 Copy
               </button>
               <a class="icon-link" href="${res.watchPath}" target="_blank">
@@ -1018,6 +1269,20 @@
     }).catch(() => {
       prompt("Copy command:", cmd);
     });
+  }
+
+  function playScannedProvider(p) {
+    const item = window.providerScanResults?.[p];
+    if (!item) return;
+    autoPlayState = null;
+    clearStallWatchdog();
+    playStream(item.playableUrl || item.streamUrl, item.type, `${p} - Episode ${item.ep} (${item.audio})`, item.subtitles || []);
+  }
+
+  function copyScannedUrl(p) {
+    const item = window.providerScanResults?.[p];
+    if (!item) return;
+    copyToClipboard(item.streamUrl);
   }
 
   function escapeHtml(str) {

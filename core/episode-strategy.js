@@ -13,6 +13,9 @@ const inflight  = new Map();
 const bgRunning = new Set();
 const PROVIDER_TIMEOUT_MS = 20_000;
 
+export const SERVER1_PROVIDERS = ["anipm", "pahenime", "anikoto", "anihq"];
+export const SERVER2_PROVIDER = "animesalt";
+
 function dedupe(key, fn) {
   if (inflight.has(key)) return inflight.get(key);
   const p = Promise.resolve().then(fn).finally(() => inflight.delete(key));

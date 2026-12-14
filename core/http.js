@@ -1,4 +1,4 @@
-const DEFAULT_TIMEOUT_MS = 8000;
+const DEFAULT_TIMEOUT_MS = 6000;
 
 let dispatcherPromise = null;
 
@@ -54,6 +54,24 @@ export async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_TI
     ...options,
     ...(signal ? { signal } : {}),
   });
+}
+
+/**
+ * Runs fetchWithTimeout with 1 quick retry on network errors, timeouts, or 5xx responses.
+ */
+export async function fetchWithRetry(url, options = {}, timeoutMs = DEFAULT_TIMEOUT_MS, retries = 1) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetchWithTimeout(url, options, timeoutMs);
+      if (res.status >= 500 && attempt < retries) continue;
+      return res;
+    } catch (err) {
+      lastError = err;
+      if (options.signal?.aborted || attempt >= retries) throw err;
+    }
+  }
+  throw lastError;
 }
 
 /**

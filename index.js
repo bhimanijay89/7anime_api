@@ -9,6 +9,8 @@ import animesaltHandler            from "./providers/animesalt.js";
 import { getEpisodesResponse, getFilteredEpisodesResponse } from "./core/episode-cache.js";
 import { resolveProviders }         from "./core/episode-strategy.js";
 import { resolveEpisodeDownloads }  from "./services/download-resolver.js";
+import { handleHlsProxy }           from "./services/hls-proxy.js";
+import { resolveAutoStream }        from "./services/stream-resolver.js";
 import { getAsync, setAsync, isFresh, mapTTL, WATCH_TTL, _CACHE_ENABLED } from "./core/smartcache.js";
 
 initHttpKeepAlive();
@@ -67,6 +69,14 @@ export default {
     await initHttpKeepAlive();
     const url  = new URL(request.url);
     const path = url.pathname;
+
+    // Guard against malformed/double-encoded URLs sent directly as request path (e.g. /https%253A...)
+    if (/^\/+https?(?::|%3A|%253A)/i.test(path)) {
+      return json({
+        success: false,
+        error: "Malformed stream path. Pass upstream URL via /proxy/hls?url=...",
+      }, 400);
+    }
 
     if (request.method === "OPTIONS") {
       return new Response(null, {
@@ -132,6 +142,29 @@ export default {
         return json(await getEpisodesResponse(anilistId, env));
       } catch (e) {
         return json({ error: e.message }, 500);
+      }
+    }
+
+    if (/^\/proxy\/hls\/?$/i.test(path)) {
+      return handleHlsProxy(request);
+    }
+
+    m = path.match(/^\/watch\/auto\/(\d+)\/(sub|dub)\/(\d+(?:\.\d+)?)\/?$/i);
+    if (m) {
+      try {
+        const result = await resolveAutoStream(request, { anilistId: m[1], category: m[2], episode: m[3] });
+        return json(result, 200);
+      } catch (e) {
+        return json({ success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
+      }
+    }
+
+    if (/^\/api\/stream\/resolve\/?$/i.test(path)) {
+      try {
+        const result = await resolveAutoStream(request);
+        return json(result, 200);
+      } catch (e) {
+        return json({ success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
       }
     }
 
@@ -232,6 +265,9 @@ export default {
         "/map/:anilistId",
         "/episodes/:anilistId",
         "/episodes/:provider[/:provider...]/:anilistId?map=true|false",
+        "/watch/auto/:anilistId/sub|dub/:episode",
+        "/api/stream/resolve?anilistId=...&episode=...&category=sub|dub",
+        "/proxy/hls?url=...&ref=...",
         "/api/animesalt/languages/:episodeId",
         "/api/:provider/download?episodeId=...&server=...&category=sub|dub",
         "/api/download?episodeId=...&provider=...&category=sub|dub",

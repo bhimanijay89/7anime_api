@@ -1,9 +1,13 @@
 import { getMedia } from "../core/anilist.js";
 import { buildTitleSearchQueries, buildTitles, episodeMeta, json } from "../core/new-provider-utils.js";
-import { get, set, isFresh, SHOW_IDENTITY_TTL } from "../core/smartcache.js";
+import { getAsync, setAsync, isFresh, SHOW_IDENTITY_TTL } from "../core/smartcache.js";
+import { dedupeInflight } from "../core/http.js";
 import { wreqFetch } from "../core/wreq.js";
 
-const SITE = "https://ani.pm";
+const anipmSeriesMemCache = new Map();
+const anipmSeriesInflight = new Map();
+
+const SITE = "https://anipm.pk";
 const EMBED = "https://embed.settlar.io";
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
 const BROWSER = process.env.ANIPM_WREQ_BROWSER || "chrome_149";
@@ -85,55 +89,67 @@ async function bootstrap(series, episode, audio) {
 
 async function resolveSeries(anilistId, ctx = {}) {
   const key = `np:match3:anipm:${anilistId}`;
-  const cached = get(key);
-  if (isFresh(cached)) return cached.data;
-  const media = ctx.media ?? await getMedia(anilistId);
-  const titles = titleVariants(media, ctx.anizip);
-  if (!titles.length) throw new Error(`Ani.pm has no AniList titles for ${anilistId}`);
-  const candidates = new Map();
-  const queries = buildTitleSearchQueries(titles, 16);
-  for (let index = 0; index < queries.length; index += 4) {
-    const batches = await Promise.all(queries.slice(index, index + 4).map(async (title) => {
-      try {
-        const url = new URL("/api/anime/search", SITE);
-        url.searchParams.set("q", title);
-        const result = await requestJson(url.href);
-        return Array.isArray(result) ? result : result?.items ?? result?.results ?? result?.data ?? [];
-      } catch {
-        return [];
-      }
-    }));
-    for (const items of batches) {
-      for (const item of items) {
-        if (item?.id && identityMatches(item, media)) {
-          const source = String(item.source || item.provider || "");
-          const sourceId = source.toLowerCase() === "anilist"
-            ? Number(item.anilistId ?? item.anilist_id) || item.id
-            : item.id;
-          if (source) candidates.set(`${source}:${sourceId}`, { id: String(sourceId), source, title: item.title || item.name || "" });
+  const mem = anipmSeriesMemCache.get(key);
+  if (mem && mem.expiresAt > Date.now()) return mem.data;
+
+  const cached = await getAsync(key);
+  if (isFresh(cached)) {
+    anipmSeriesMemCache.set(key, { data: cached.data, expiresAt: Date.now() + SHOW_IDENTITY_TTL });
+    return cached.data;
+  }
+
+  return dedupeInflight(anipmSeriesInflight, String(anilistId), async () => {
+    const media = ctx.media ?? await getMedia(anilistId);
+    const titles = titleVariants(media, ctx.anizip);
+    if (!titles.length) throw new Error(`Ani.pm has no AniList titles for ${anilistId}`);
+    const candidates = new Map();
+    const queries = buildTitleSearchQueries(titles, 16);
+    for (let index = 0; index < queries.length; index += 4) {
+      const batches = await Promise.all(queries.slice(index, index + 4).map(async (title) => {
+        try {
+          const url = new URL("/api/anime/search", SITE);
+          url.searchParams.set("q", title);
+          const result = await requestJson(url.href);
+          return Array.isArray(result) ? result : result?.items ?? result?.results ?? result?.data ?? [];
+        } catch {
+          return [];
+        }
+      }));
+      for (const items of batches) {
+        for (const item of items) {
+          if (item?.id && identityMatches(item, media)) {
+            const source = String(item.source || item.provider || "");
+            const sourceId = source.toLowerCase() === "anilist"
+              ? Number(item.anilistId ?? item.anilist_id) || item.id
+              : item.id;
+            if (source) candidates.set(`${source}:${sourceId}`, { id: String(sourceId), source, title: item.title || item.name || "" });
+          }
         }
       }
+      if (candidates.size > 0) break;
     }
-  }
-  for (const candidate of candidates.values()) {
-    for (const episode of [1]) {
-      try {
-        const data = await bootstrap(candidate, episode, "sub");
-        const core = verifyBootstrap(data, media);
-        const episodes = Array.isArray(core.episodes) ? core.episodes : [];
-        const series = {
-          ...candidate,
-          title: core.title || candidate.title,
-          episodes,
-          packages: data.anipmPackages?.episodes ?? data.packages?.episodes ?? {},
-        };
-        if (!episodes.length) continue;
-        set(key, series, SHOW_IDENTITY_TTL);
-        return series;
-      } catch {}
+    for (const candidate of candidates.values()) {
+      for (const episode of [1]) {
+        try {
+          const data = await bootstrap(candidate, episode, "sub");
+          const core = verifyBootstrap(data, media);
+          const episodes = Array.isArray(core.episodes) ? core.episodes : [];
+          const series = {
+            ...candidate,
+            title: core.title || candidate.title,
+            episodes,
+            packages: data.anipmPackages?.episodes ?? data.packages?.episodes ?? {},
+          };
+          if (!episodes.length) continue;
+          anipmSeriesMemCache.set(key, { data: series, expiresAt: Date.now() + SHOW_IDENTITY_TTL });
+          while (anipmSeriesMemCache.size > 256) anipmSeriesMemCache.delete(anipmSeriesMemCache.keys().next().value);
+          await setAsync(key, series, SHOW_IDENTITY_TTL);
+          return series;
+        } catch {}
+      }
     }
-  }
-  throw new Error(`Ani.pm could not confidently map AniList ${anilistId}`);
+    throw new Error(`Ani.pm could not confidently map AniList ${anilistId}`);
+  });
 }
 
 function episodeNumber(item) {
@@ -410,9 +426,22 @@ async function handleWatch(anilistId, audio, epNum, ctx = {}) {
   const hardFirst = packageInfo?.[hardChannel + "First"] === true;
   const channels = hasHard && hardFirst ? [hardChannel, audio] : [audio, ...(hasHard ? [hardChannel] : [])];
   const streams = [];
-  for (const channel of channels) {
-    try {
-      const resolvedSources = await getChannelUrl(currentSeries, epNum, audio, channel);
+  const [channelSettled, betaSettled] = await Promise.allSettled([
+    Promise.allSettled(channels.map(async (channel) => ({
+      channel,
+      resolvedSources: await getChannelUrl(currentSeries, epNum, audio, channel),
+    }))),
+    getBetaServer(anilistId).then((info) => betaServerStreams(info, anilistId, epNum, audio)),
+  ]);
+
+  if (channelSettled.status === "fulfilled") {
+    for (const entry of channelSettled.value) {
+      if (entry.status !== "fulfilled") {
+        const idx = channelSettled.value.indexOf(entry);
+        if (channels[idx] === audio) throw entry.reason;
+        continue;
+      }
+      const { channel, resolvedSources } = entry.value;
       for (const resolved of resolvedSources) {
         streams.push({
           url: resolved.url,
@@ -427,11 +456,11 @@ async function handleWatch(anilistId, audio, epNum, ctx = {}) {
           isActive: streams.length === 0,
         });
       }
-    } catch (error) {
-      if (channel === audio) throw error;
     }
   }
-  streams.push(...await betaServerStreams(await getBetaServer(anilistId), anilistId, epNum, audio));
+  if (betaSettled.status === "fulfilled" && Array.isArray(betaSettled.value)) {
+    streams.push(...betaSettled.value);
+  }
   return json({
     anilistId: Number(anilistId),
     episode: Number(epNum),

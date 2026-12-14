@@ -1,5 +1,5 @@
 import { getMedia } from "../core/anilist.js";
-import { dedupeInflight, fetchWithTimeout } from "../core/http.js";
+import { dedupeInflight, fetchWithRetry, fetchWithTimeout } from "../core/http.js";
 import {
   attr,
   buildTitles,
@@ -120,7 +120,7 @@ function extractSlugFromInput(raw) {
 }
 
 async function requestText(url, headers = {}, options = {}) {
-  const response = await fetchWithTimeout(url, {
+  const response = await fetchWithRetry(url, {
     ...options,
     headers: {
       "User-Agent": UA,
@@ -128,7 +128,7 @@ async function requestText(url, headers = {}, options = {}) {
       "Accept-Language": "en-US,en;q=0.9",
       ...headers,
     },
-  }, 8000);
+  }, 6000, 1);
   const body = await response.text();
   if (!response.ok) {
     const error = new Error(`AnimeSalt HTTP ${response.status}: ${url}`);
@@ -347,6 +347,28 @@ function mapAniListInstallment(series, media, titles, expected, relationOffset) 
     season.globalEnd = total + season.count;
     total = season.globalEnd;
   }
+
+  // Long-running / continuous AniList series (e.g. One Piece, Naruto) span multiple AnimeSalt season tabs
+  const isContinuousSeries = seasonMarker === null
+    && partMarker === null
+    && (!relationOffset || relationOffset === 0)
+    && sorted.length > 1
+    && String(media?.format ?? "").toUpperCase() !== "SPECIAL"
+    && (!expected || total <= expected * 1.15);
+
+  if (isContinuousSeries) {
+    const merged = [];
+    for (const season of sorted) {
+      season.episodes.forEach((episode, index) => {
+        const number = season.globalStart + index;
+        if (!expected || number <= expected) {
+          merged.push({ ...episode, number, globalNumber: number, providerSeason: season.season });
+        }
+      });
+    }
+    return merged.sort((left, right) => left.number - right.number);
+  }
+
   let selected = seasonMarker === null ? null : sorted.find((season) => season.season === seasonMarker);
   let offset = Number.isFinite(relationOffset) ? relationOffset : null;
   if (!selected && offset !== null) {
@@ -398,7 +420,12 @@ async function resolveSeries(anilistId, ctx = {}) {
           if (!candidates.has(item.slug)) candidates.set(item.slug, item);
         }
       }
-      if (candidates.size >= 8 && index >= 5) break;
+      const hasExact = [...candidates.values()].some((c) => {
+        const ct = [c.title, c.slug.replace(/-/g, " ")];
+        return !titleMarkersConflict(titles, ct, media.format, { allowMissing: true })
+          && titleIdentityScore(titles, ct) >= 0.92;
+      });
+      if (hasExact || (candidates.size >= 8 && index >= 5)) break;
     }
     const ranked = [...candidates.values()].map((candidate) => {
       const candidateTitles = [candidate.title, candidate.slug.replace(/-/g, " ")];
@@ -659,12 +686,20 @@ function streamUrl(requestUrl, slug, audio, language, resource = "") {
   return url.href;
 }
 
+const BLOCKED_MEDIA_ASSET_RE = /\.(?:js|mjs|css|woff2?|ttf|otf|eot|svg|html?)(?:$|\?)/i;
+
+function isBlockedWebAssetUrl(urlObj) {
+  return BLOCKED_MEDIA_ASSET_RE.test(urlObj.pathname);
+}
+
 function rewriteManifest(manifest, source, baseUrl, requestUrl, slug, audio, language) {
   const chosen = findMatchingTrack(source.audioTracks, language)
     ?? source.audioTracks.find((track) => track.language === language || track.name === language);
   const rewriteResource = (uri, trackLang = language) => {
     const target = new URL(uri, baseUrl);
-    if (target.protocol !== "https:" || target.username || target.password) throw new Error("AnimeSalt returned an invalid media URL");
+    if (target.protocol !== "https:" || target.username || target.password || isBlockedWebAssetUrl(target)) {
+      throw new Error("AnimeSalt returned an invalid media URL");
+    }
     source.allowedOrigins.add(target.origin);
     return streamUrl(requestUrl, slug, audio, trackLang, target.href);
   };
@@ -781,8 +816,14 @@ async function handleStream(request, rawSlug, rawAudio) {
       let target;
       try { target = new URL(Buffer.from(resourceParam, "base64url").toString("utf8")); }
       catch { return json({ success: false, error: "Invalid media URL" }, 400); }
-      if (target.protocol !== "https:" || !source.allowedOrigins.has(target.origin) || target.username || target.password) {
-        return json({ success: false, error: "Invalid media URL" }, 400);
+      if (
+        target.protocol !== "https:"
+        || !source.allowedOrigins.has(target.origin)
+        || target.username
+        || target.password
+        || isBlockedWebAssetUrl(target)
+      ) {
+        return json({ success: false, error: "Invalid or non-media resource URL" }, 400);
       }
       upstreamUrl = target.href;
     }

@@ -1,0 +1,251 @@
+import { getMedia } from "../core/anilist.js";
+import { dedupeInflight, withTimeout } from "../core/http.js";
+import { getAsync, isFresh, setAsync } from "../core/smartcache.js";
+import {
+  buildFilteredEpisodesWithCache,
+  SERVER1_PROVIDERS,
+  SERVER2_PROVIDER,
+} from "../core/episode-strategy.js";
+import { buildHlsProxyUrl } from "./hls-proxy.js";
+import anihqHandler from "../providers/anihq.js";
+import anikotoHandler from "../providers/anikoto.js";
+import pahenimeHandler from "../providers/pahenime.js";
+import anipmHandler from "../providers/anipm.js";
+import animesaltHandler from "../providers/animesalt.js";
+
+const WINNER_TTL = 4 * 24 * 60 * 60 * 1000; // 345,600s (4 days)
+const STEP_TIMEOUT_MS = 18_000;
+const SERVER2_TIMEOUT_MS = 10_000;
+const winnerMemCache = new Map();
+const resolveInflight = new Map();
+
+const HANDLERS = {
+  anipm: anipmHandler,
+  pahenime: pahenimeHandler,
+  anikoto: anikotoHandler,
+  anihq: anihqHandler,
+  animesalt: animesaltHandler,
+};
+
+function attachProxiedUrls(streams, origin) {
+  return (Array.isArray(streams) ? streams : []).map((s) => {
+    if (!s || typeof s.url !== "string" || s.type === "embed") return s;
+    const isAlreadyLocal =
+      s.url.startsWith(`${origin}/stream/`)
+      || s.url.startsWith(`${origin}/proxy/hls`)
+      || s.url.startsWith("/stream/")
+      || s.url.startsWith("/proxy/hls");
+    const isHls = s.type === "hls" || /\.m3u8(?:$|\?)/i.test(s.url);
+    const proxiedUrl = isAlreadyLocal
+      ? s.url
+      : isHls
+        ? buildHlsProxyUrl(origin, s.url, s.referer || "")
+        : s.url;
+    return {
+      ...s,
+      proxiedUrl,
+    };
+  });
+}
+
+async function getWinningProvider(anilistId, category) {
+  const key = `winner:v1:${anilistId}:${category}`;
+  const mem = winnerMemCache.get(key);
+  if (mem && mem.expiresAt > Date.now()) return mem.provider;
+  const cached = await getAsync(key);
+  if (cached && isFresh(cached) && typeof cached.data === "string") {
+    winnerMemCache.set(key, { provider: cached.data, expiresAt: Date.now() + WINNER_TTL });
+    return cached.data;
+  }
+  return null;
+}
+
+async function setWinningProvider(anilistId, category, provider) {
+  const key = `winner:v1:${anilistId}:${category}`;
+  winnerMemCache.set(key, { provider, expiresAt: Date.now() + WINNER_TTL });
+  while (winnerMemCache.size > 500) winnerMemCache.delete(winnerMemCache.keys().next().value);
+  await setAsync(key, provider, WINNER_TTL);
+}
+
+async function trySingleProvider(provider, anilistId, epNum, category, origin, media, lang = "", stepTimeoutMs = STEP_TIMEOUT_MS) {
+  const handler = HANDLERS[provider];
+  if (!handler) throw new Error(`Unknown provider: ${provider}`);
+
+  const epMap = await withTimeout(
+    () => buildFilteredEpisodesWithCache(anilistId, new Set([provider]), media, null),
+    stepTimeoutMs,
+    `${provider} episodes`
+  );
+  const pData = epMap?.[provider];
+  if (!pData || pData.error) {
+    throw new Error(pData?.error || `${provider} returned no episode data`);
+  }
+
+  const list = pData.episodes?.[category] ?? [];
+  const targetEp = list.find((item) => Number(item.number) === Number(epNum));
+  if (!targetEp?.id) {
+    throw new Error(`${provider} has no ${category} episode ${epNum}`);
+  }
+
+  const watchPath = targetEp.id.startsWith("/") ? targetEp.id : `/${targetEp.id}`;
+  const watchUrl = new URL(watchPath, origin);
+  if (lang && provider === "animesalt") watchUrl.searchParams.set("lang", lang);
+
+  const watchRes = await withTimeout(
+    () => handler.fetch(new Request(watchUrl.toString(), { method: "GET" })),
+    stepTimeoutMs,
+    `${provider} watch`
+  );
+  const watchData = await watchRes.json().catch(() => null);
+  if (!watchRes.ok || !watchData) {
+    throw new Error(watchData?.error || `${provider} watch HTTP ${watchRes.status}`);
+  }
+
+  const streams = attachProxiedUrls(watchData.streams, origin);
+  const playable = streams.filter((s) => s && s.type !== "embed" && typeof s.url === "string" && /^https?:\/\//i.test(s.url));
+  if (!playable.length) {
+    throw new Error(`${provider} returned 0 playable direct streams`);
+  }
+
+  const active = playable.find((s) => s.isActive) ?? playable[0];
+  return {
+    provider,
+    episodeId: targetEp.id,
+    stream: active,
+    streams,
+    subtitles: watchData.subtitles ?? active.subtitles ?? [],
+    downloads: watchData.downloads ?? [],
+    defaultLanguage: watchData.defaultLanguage ?? null,
+    availableLanguages: watchData.availableLanguages ?? null,
+    streamsByLanguage: watchData.streamsByLanguage ?? null,
+  };
+}
+
+/**
+ * Resolves Server 1 (strict sequential one-by-one waterfall across anipm -> pahenime -> anikoto -> anihq)
+ * and Server 2 (AnimeSalt multi-language) for unified playback & automatic stall failover.
+ */
+export async function resolveAutoStream(request, params = {}) {
+  const url = new URL(request.url);
+  const origin = url.origin;
+
+  const rawAnilistId = params.anilistId || url.searchParams.get("anilistId") || url.searchParams.get("id") || "";
+  const rawEp = params.episode || url.searchParams.get("episode") || url.searchParams.get("ep") || "1";
+  const category = String(params.category || url.searchParams.get("category") || url.searchParams.get("audio") || "sub")
+    .trim()
+    .toLowerCase();
+  const preferred = String(url.searchParams.get("provider") || "").trim().toLowerCase();
+  const lang = String(url.searchParams.get("lang") || "").trim();
+  const serverMode = String(url.searchParams.get("server") || "").trim();
+  const excludeSet = new Set(
+    String(url.searchParams.get("exclude") || "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  const anilistId = Number(rawAnilistId);
+  const epNum = Number(rawEp);
+  if (!Number.isInteger(anilistId) || anilistId <= 0) {
+    throw Object.assign(new Error("Invalid or missing anilistId"), { status: 400 });
+  }
+  if (!Number.isFinite(epNum) || epNum <= 0) {
+    throw Object.assign(new Error("Invalid or missing episode number"), { status: 400 });
+  }
+  if (category !== "sub" && category !== "dub") {
+    throw Object.assign(new Error("category must be 'sub' or 'dub'"), { status: 400 });
+  }
+
+  const dedupeKey = `auto:${anilistId}:${category}:${epNum}:${preferred}:${lang}:${serverMode}:${[...excludeSet].sort().join(",")}`;
+
+  const media = await getMedia(anilistId).catch(() => null);
+
+  return dedupeInflight(resolveInflight, dedupeKey, async () => {
+    const runServer1 = async () => {
+      if (serverMode === "2") return { server1: null, tried: [] };
+      const cachedWinner = await getWinningProvider(anilistId, category);
+      const baseOrder = [...SERVER1_PROVIDERS];
+      const ordered = [];
+      for (const candidate of [preferred, cachedWinner, ...baseOrder]) {
+        if (!candidate || !SERVER1_PROVIDERS.includes(candidate)) continue;
+        if (excludeSet.has(candidate) || ordered.includes(candidate)) continue;
+        ordered.push(candidate);
+      }
+
+      const tried = [];
+      for (let i = 0; i < ordered.length; i++) {
+        const provider = ordered[i];
+        try {
+          const resolved = await trySingleProvider(provider, anilistId, epNum, category, origin, media);
+          if (provider !== cachedWinner) {
+            await setWinningProvider(anilistId, category, provider);
+          }
+          return {
+            server1: {
+              ...resolved,
+              cachedWinner: Boolean(cachedWinner && provider === cachedWinner && i === 0),
+              fallbackProviders: ordered.slice(i + 1),
+            },
+            tried,
+          };
+        } catch (err) {
+          tried.push({ provider, error: err.message });
+        }
+      }
+      return { server1: null, tried };
+    };
+
+    const runServer2 = async () => {
+      if (serverMode === "1") return null;
+      try {
+        const s2 = await withTimeout(
+          () => trySingleProvider(SERVER2_PROVIDER, anilistId, epNum, category, origin, media, lang, SERVER2_TIMEOUT_MS),
+          SERVER2_TIMEOUT_MS,
+          "Server 2 (animesalt)"
+        );
+        return {
+          label: "Server 2 (Multi-Language)",
+          ...s2,
+        };
+      } catch (err) {
+        return {
+          provider: SERVER2_PROVIDER,
+          label: "Server 2 (Multi-Language)",
+          error: err.message,
+        };
+      }
+    };
+
+    // Run Server 1 (strictly sequential internally) concurrently with Server 2
+    const [s1Res, server2] = await Promise.all([runServer1(), runServer2()]);
+    let { server1, tried } = s1Res;
+
+    // Final fallback: if all Server 1 providers failed, promote working Server 2 into server1 slot
+    if (!server1 && server2?.stream && serverMode !== "2") {
+      server1 = {
+        ...server2,
+        cachedWinner: false,
+        fallbackProviders: [],
+        promotedFromServer2: true,
+      };
+    }
+
+    if (!server1 && (!server2 || server2.error)) {
+      throw Object.assign(
+        new Error(`No playable stream found for AniList ${anilistId} Ep ${epNum} (${category})`),
+        { status: 404, details: tried }
+      );
+    }
+
+    return {
+      success: true,
+      anilistId,
+      episode: epNum,
+      category,
+      title: media?.title?.english || media?.title?.romaji || null,
+      server1,
+      server2,
+      ...(tried.length ? { failedAttempts: tried } : {}),
+    };
+  });
+}

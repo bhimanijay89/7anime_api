@@ -1,5 +1,5 @@
 import { get, set, isFresh, SHOW_IDENTITY_TTL } from "./smartcache.js";
-import { fetchWithTimeout } from "./http.js";
+import { fetchWithRetry } from "./http.js";
 
 export const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -7,14 +7,14 @@ export const UA =
 const RELATION_FRAGMENT = `edges{relationType(version:2) node{id type episodes relations{edges{relationType(version:2) node{id type episodes relations{edges{relationType(version:2) node{id type episodes relations{edges{relationType(version:2) node{id type episodes}}}}}}}}}}}`;
 
 export async function fetchHtml(url, headers = {}) {
-  const res = await fetchWithTimeout(url, {
+  const res = await fetchWithRetry(url, {
     headers: {
       "User-Agent": UA,
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       "Accept-Language": "en-US,en;q=0.9",
       ...headers,
     },
-  }, 8000);
+  }, 6000, 1);
   if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
   return res.text();
 }
@@ -472,11 +472,11 @@ export async function findTopSlugs(titles, searchFn, n = 6) {
 }
 
 async function anilistQuery(query, variables) {
-  const res = await fetchWithTimeout("https://graphql.anilist.co", {
+  const res = await fetchWithRetry("https://graphql.anilist.co", {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ query, variables }),
-  }, 6000);
+  }, 6000, 1);
   if (!res.ok) throw new Error(`AniList HTTP ${res.status}`);
   const json = await res.json();
   if (json.errors?.length) throw new Error(`AniList: ${json.errors[0].message}`);
