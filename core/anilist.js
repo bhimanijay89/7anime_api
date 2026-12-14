@@ -1,3 +1,5 @@
+import { fetchWithTimeout } from "./http.js";
+
 const __name = (fn, _) => fn;
 
 var resolved = new Map();
@@ -30,15 +32,15 @@ async function mediaFromResponse(res) {
 }
 
 async function fetchFromAniListWeb(body) {
-  const home = await fetch(`${ANILIST_WEB}/`, {
+  const home = await fetchWithTimeout(`${ANILIST_WEB}/`, {
     headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
-  }).catch(() => null);
+  }, 6000).catch(() => null);
   if (!home?.ok) return null;
   const html = await home.text();
   const token = html.match(/window\.al_token\s*=\s*"([^"]+)"/)?.[1];
   const cookie = cookiesFromHeaders(home.headers);
   if (!token || !cookie) return null;
-  const res = await fetch(`${ANILIST_WEB}/graphql`, {
+  const res = await fetchWithTimeout(`${ANILIST_WEB}/graphql`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -50,18 +52,18 @@ async function fetchFromAniListWeb(body) {
       Cookie: cookie,
     },
     body,
-  }).catch(() => null);
+  }, 6000).catch(() => null);
   return mediaFromResponse(res);
 }
 
 async function fetchFromAniList(id) {
   const fullQuery = `query($id:Int){Media(id:$id,type:ANIME){id idMal title{english romaji native} status format episodes seasonYear startDate{year} genres synonyms nextAiringEpisode{episode airingAt timeUntilAiring}}}`;
   const body = JSON.stringify({ query: fullQuery, variables: { id } });
-  const res = await fetch("https://graphql.anilist.co", {
+  const res = await fetchWithTimeout("https://graphql.anilist.co", {
     method: "POST",
     headers: { "Content-Type": "application/json", "Accept": "application/json", "User-Agent": UA },
     body,
-  }).catch(() => null);
+  }, 6000).catch(() => null);
   return await mediaFromResponse(res) ?? fetchFromAniListWeb(body);
 }
 
@@ -70,14 +72,15 @@ async function getMedia(anilistId) {
   if (resolved.has(id)) return resolved.get(id);
   if (inflight.has(id)) return inflight.get(id);
   const promise = (async () => {
-    const arm = await fetch(`${ARM}?source=anilist&id=${id}`, {
-      headers: { "User-Agent": UA, "Accept": "application/json" }
-    }).then((r) => {
-      if (!r.ok) return null;
-      return r.json();
-    }).catch(() => null);
+    const [armRes, alRes] = await Promise.allSettled([
+      fetchWithTimeout(`${ARM}?source=anilist&id=${id}`, {
+        headers: { "User-Agent": UA, "Accept": "application/json" }
+      }, 6000).then((r) => (r.ok ? r.json() : null)),
+      fetchFromAniList(id),
+    ]);
 
-    const al = await fetchFromAniList(id);
+    const arm = armRes.status === "fulfilled" ? armRes.value : null;
+    const al = alRes.status === "fulfilled" ? alRes.value : null;
     if (!al) throw new Error(`No data found for AniList ID ${id}`);
     const media = {
       id,

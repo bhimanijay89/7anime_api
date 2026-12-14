@@ -43,15 +43,11 @@ async function main() {
   console.log("\n=== Phase 2: Audit All 10 Providers ===");
   const providersToAudit = [
     "anipm",
-    "animegg",
-    "kaa",
     "anikoto",
     "reanime",
-    "anizone",
     "anihq",
     "pahenime",
-    "aniwaves",
-    "animenosub"
+    "animesalt"
   ];
 
   const report = [];

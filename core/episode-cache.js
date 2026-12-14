@@ -2,6 +2,7 @@ import { forgetMedia, getMedia } from "./anilist.js";
 import { mapAnimeIds } from "./mapper.js";
 import { buildEpisodesWithCache, buildFilteredEpisodesWithCache } from "./episode-strategy.js";
 import { get, set, getAsync, setAsync, needsRefresh, delAsync, delByPrefixAsync } from "./smartcache.js";
+import { dedupeInflight, fetchWithTimeout } from "./http.js";
 
 const ANIZIP = "https://api.ani.zip/mappings";
 const MIN = 60_000;
@@ -14,6 +15,7 @@ const AIRING_EARLY_WINDOW = 10 * MIN;
 const AIRING_FAST_WINDOW = 6 * HOUR;
 
 const refreshing = new Set();
+const responseInflight = new Map();
 
 function runBackground(env, promise) {
   const waitUntil = env?.context?.waitUntil ?? env?.waitUntil;
@@ -39,12 +41,19 @@ function latestEpisodeFromResponse(data) {
 
 function hasCurrentProviders(data) {
   return data &&
-    Object.prototype.hasOwnProperty.call(data, "anizone") &&
-    Object.prototype.hasOwnProperty.call(data, "aniwaves") &&
-    Object.prototype.hasOwnProperty.call(data, "animeonsen") &&
-    Object.prototype.hasOwnProperty.call(data, "anipm") &&
+    Object.prototype.hasOwnProperty.call(data, "anihq") &&
+    Object.prototype.hasOwnProperty.call(data, "reanime") &&
+    Object.prototype.hasOwnProperty.call(data, "anikoto") &&
     Object.prototype.hasOwnProperty.call(data, "pahenime") &&
-    Object.prototype.hasOwnProperty.call(data, "anihq");
+    Object.prototype.hasOwnProperty.call(data, "anipm") &&
+    Object.prototype.hasOwnProperty.call(data, "animesalt") &&
+    !Object.prototype.hasOwnProperty.call(data, "animedunya") &&
+    !Object.prototype.hasOwnProperty.call(data, "anizone") &&
+    !Object.prototype.hasOwnProperty.call(data, "animenosub") &&
+    !Object.prototype.hasOwnProperty.call(data, "animeonsen") &&
+    !Object.prototype.hasOwnProperty.call(data, "animegg") &&
+    !Object.prototype.hasOwnProperty.call(data, "aniwaves") &&
+    !Object.prototype.hasOwnProperty.call(data, "kaa");
 }
 
 function latestEpisodeFromAniZip(anizip) {
@@ -52,23 +61,30 @@ function latestEpisodeFromAniZip(anizip) {
   return nums.length ? Math.max(...nums) : null;
 }
 
-function resolveShared(anilistId, freshMedia = false) {
+async function resolveShared(anilistId, freshMedia = false) {
   if (freshMedia) forgetMedia(anilistId);
-  return Promise.all([
-    getMedia(anilistId).catch(() => null),
-    fetch(`${ANIZIP}?anilist_id=${anilistId}`).then((r) => r.json()).catch(() => null),
+  const [mediaRes, anizipRes] = await Promise.allSettled([
+    getMedia(anilistId),
+    fetchWithTimeout(`${ANIZIP}?anilist_id=${anilistId}`, {}, 6000).then((r) => (r.ok ? r.json() : null)),
   ]);
+  return [
+    mediaRes.status === "fulfilled" ? mediaRes.value : null,
+    anizipRes.status === "fulfilled" ? anizipRes.value : null,
+  ];
 }
 
 async function clearProviderCache(anilistId, media) {
-  for (const p of ["pahe", "manga", "anihq", "reanime", "anikoto", "animegg", "anizone", "aniwaves", "pahenime", "animeonsen", "anipm"]) {
+  for (const p of ["pahe", "manga", "anihq", "reanime", "anikoto", "pahenime", "anipm", "animesalt"]) {
     await delAsync(`epv:${p}:${anilistId}`);
     if (p === "reanime" || p === "anikoto") {
       await delAsync(`epv:${p}:v2:${anilistId}`);
     }
     await delAsync(`epv:match2:${p}:${anilistId}`);
+    await delAsync(`epv:match4:${p}:${anilistId}`);
   }
+  await delAsync(`epv:match3:anipm:${anilistId}`);
   await delAsync(`np:anihq:v1:${anilistId}`);
+  await delAsync(`np:match4:animesalt:${anilistId}`);
   if (media?.idMal) {
     await delAsync(`jm:${media.idMal}`);
     await delByPrefixAsync(`jp:${media.idMal}:`);
@@ -78,10 +94,13 @@ async function clearProviderCache(anilistId, media) {
 async function buildResponse(anilistId, media, anizip, forceRefresh = false) {
   if (forceRefresh) await clearProviderCache(anilistId, media);
 
-  const [providerResult, mappingResult] = await Promise.all([
+  const [providerRes, mappingRes] = await Promise.allSettled([
     buildEpisodesWithCache(anilistId, media, anizip),
-    mapAnimeIds(anilistId).catch(() => null),
+    mapAnimeIds(anilistId),
   ]);
+
+  const providerResult = providerRes.status === "fulfilled" ? providerRes.value : {};
+  const mappingResult = mappingRes.status === "fulfilled" ? mappingRes.value : null;
 
   return {
     page: 1,
@@ -190,32 +209,40 @@ export async function getEpisodesResponse(anilistId, env) {
     return entry.data;
   }
 
-  const [media, anizip] = await resolveShared(anilistId);
-  const result = await buildResponse(anilistId, media, anizip);
-  await setAsync(cacheKey, result, FULL_TTL, NORMAL_PROBE_INTERVAL);
-  writeSyncState(anilistId, {
-    lastProbeAt: Date.now(),
-    lastSyncAt: Date.now(),
-    latestEpisode: latestEpisodeFromResponse(result),
-    nextEpisode: media?.nextAiringEpisode?.episode ?? null,
-    nextAiringAt: media?.nextAiringEpisode?.airingAt ?? null,
-    syncing: false,
+  return dedupeInflight(responseInflight, cacheKey, async () => {
+    const [media, anizip] = await resolveShared(anilistId);
+    const result = await buildResponse(anilistId, media, anizip);
+    await setAsync(cacheKey, result, FULL_TTL, NORMAL_PROBE_INTERVAL);
+    writeSyncState(anilistId, {
+      lastProbeAt: Date.now(),
+      lastSyncAt: Date.now(),
+      latestEpisode: latestEpisodeFromResponse(result),
+      nextEpisode: media?.nextAiringEpisode?.episode ?? null,
+      nextAiringAt: media?.nextAiringEpisode?.airingAt ?? null,
+      syncing: false,
+    });
+    return result;
   });
-  return result;
 }
 
 export async function getFilteredEpisodesResponse(anilistId, providers, includeMap) {
-  const [media, anizip] = await resolveShared(anilistId);
+  const dedupeKey = `episodes:filtered:${anilistId}:${[...providers].sort().join(",")}:${includeMap}`;
+  return dedupeInflight(responseInflight, dedupeKey, async () => {
+    const [media, anizip] = await resolveShared(anilistId);
 
-  const [providerResult, mappingResult] = await Promise.all([
-    buildFilteredEpisodesWithCache(anilistId, providers, media, anizip),
-    includeMap ? mapAnimeIds(anilistId).catch(() => null) : Promise.resolve(null),
-  ]);
+    const [providerRes, mappingRes] = await Promise.allSettled([
+      buildFilteredEpisodesWithCache(anilistId, providers, media, anizip),
+      includeMap ? mapAnimeIds(anilistId) : Promise.resolve(null),
+    ]);
 
-  return {
-    page: 1,
-    type: "filtered",
-    ...(includeMap ? { mappings: mappingResult?.mappings ?? null } : {}),
-    ...providerResult,
-  };
+    const providerResult = providerRes.status === "fulfilled" ? providerRes.value : {};
+    const mappingResult = mappingRes.status === "fulfilled" ? mappingRes.value : null;
+
+    return {
+      page: 1,
+      type: "filtered",
+      ...(includeMap ? { mappings: mappingResult?.mappings ?? null } : {}),
+      ...providerResult,
+    };
+  });
 }

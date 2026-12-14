@@ -1,5 +1,6 @@
 const __name = (fn, _) => fn;
 import { getMedia } from './anilist.js';
+import { fetchWithTimeout } from './http.js';
 
 var ARM2 = "https://arm.haglund.dev/api/v2/ids";
 var UA2 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/121.0";
@@ -12,9 +13,9 @@ function hashFranchiseId(str) {
 }
 __name(hashFranchiseId, "hashFranchiseId");
 async function fetchARM(anilistId) {
-  const res = await fetch(`${ARM2}?source=anilist&id=${anilistId}`, {
+  const res = await fetchWithTimeout(`${ARM2}?source=anilist&id=${anilistId}`, {
     headers: { "User-Agent": UA2, "Accept": "application/json" }
-  }).catch(() => null);
+  }, 6000).catch(() => null);
   if (!res || !res.ok) return null;
   return res.json().catch(() => null);
 }
@@ -41,11 +42,11 @@ async function fetchAniListRelations(anilistId) {
     }
   }`;
   try {
-    const res = await fetch("https://graphql.anilist.co", {
+    const res = await fetchWithTimeout("https://graphql.anilist.co", {
       method: "POST",
       headers: { "Content-Type": "application/json", "Accept": "application/json" },
       body: JSON.stringify({ query: q, variables: { id: Number(anilistId) } })
-    });
+    }, 6000);
     if (!res.ok) return null;
     const json6 = await res.json();
     return json6.data?.Media ?? null;
@@ -55,11 +56,14 @@ async function fetchAniListRelations(anilistId) {
 }
 __name(fetchAniListRelations, "fetchAniListRelations");
 async function mapAnimeIds(anilistId) {
-  const [arm, media, alRelations] = await Promise.all([
+  const [armRes, mediaRes, alRelRes] = await Promise.allSettled([
     fetchARM(anilistId),
-    getMedia(anilistId).catch(() => null),
+    getMedia(anilistId),
     fetchAniListRelations(anilistId)
   ]);
+  const arm = armRes.status === "fulfilled" ? armRes.value : null;
+  const media = mediaRes.status === "fulfilled" ? mediaRes.value : null;
+  const alRelations = alRelRes.status === "fulfilled" ? alRelRes.value : null;
   const malId = arm?.myanimelist ?? null;
   const format = media?.format ?? null;
   const year = media?.seasonYear ?? null;

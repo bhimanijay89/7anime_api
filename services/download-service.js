@@ -19,14 +19,8 @@ export const PROVIDER_PRIORITY = [
   "anihq",
   "reanime",
   "anikoto",
-  "anizone",
-  "aniwaves",
-  "animeonsen",
-  "animenosub",
-  "animegg",
   "pahenime",
-  "animedunya",
-  "kaa",
+  "animesalt",
 ];
 
 /**

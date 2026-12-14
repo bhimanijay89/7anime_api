@@ -1,16 +1,10 @@
 <div align="center">
 
-
 <img src="docs/logo.png" height="80" alt="7Anime"/>
-
 
 # 7Anime API
 
-**Anime streaming aggregator API — one endpoint, all your sources.**
-
-![Views](https://visitor-badge.laobi.icu/badge?page_id=walterwhite-69.Anivexa-API)
-[![GitHub stars](https://img.shields.io/github/stars/walterwhite-69/Anivexa-API?style=flat-square&color=yellow)](https://github.com/walterwhite-69/Anivexa-API/stargazers)
-
+**Anime streaming & download aggregator API — one endpoint, all your sources.**
 
 </div>
 
@@ -18,31 +12,38 @@
 
 ## What is this?
 
-A single API that aggregates anime episode lists and streaming links from multiple providers. Give it an AniList ID, get back everything — episodes, sources, and stream URLs — all in one place.
+A single API that aggregates anime episode lists, streaming links, and downloadable video variants from multiple providers. Give it an AniList ID, get back everything — episodes, sources, stream URLs, and direct download qualities — all in one place.
 
 ## Notice!
-***This API intentionally uses AniList as its catalog and identity layer. When AniList is unavailable, the API may be partially unavailable or unstable as well. If you do not want an AniList-backed catalog, this simply is not the API for your use case!. So dont bother using it.***
+***This API intentionally uses AniList as its catalog and identity layer. When AniList is unavailable, the API may be partially unavailable or unstable as well. If you do not want an AniList-backed catalog, this simply is not the API for your use case!.***
 
 ---
 
 ## Providers
 
-Twelve providers are wired into the API. Coverage and stream availability vary by title and upstream site conditions.
+Six active providers are wired into the API. Coverage and stream availability vary by title and upstream site conditions.
 
-| Provider | Highlights |
+| Provider | API Route Name | Highlights |
+|---|---|---|
+| **AniHQ** | `anihq` | Sub/dub catalogs; title and installment matching |
+| **Reanime** | `reanime` | Broad catalog; FlixCloud manifest proxy support |
+| **AniKoto** | `anikoto` | Broad catalog; MegaPlay HLS + direct download links |
+| **Pahenime** | `pahenime` | AniList-ID-verified catalog; decoded HLS and player embed |
+| **Ani.pm** | `anipm` | Soft-sub and hard-sub variants |
+| **AnimeSalt** | `animesalt` | Season-aware matching; Ravok HLS and language-specific server embeds |
+
+### Embed Extractors
+
+| Extractor | Coverage |
 |---|---|
-| **AniHQ** | Sub/dub catalogs; title and installment matching |
-| **Reanime** | Broad catalog |
-| **AniKoto** | Broad catalog |
-| **AnimeGG** | Fuzzy title matching |
-| **AnimeNoSub** | Sub and dub episodes |
-| **AniZone** | Sub, HLS, and subtitles |
-| **AniWaves** | HLS, MP4, and embed fallbacks |
-| **Pahenime** | AniList-ID-verified catalog; sub/dub player embeds |
-| **Kickassanime** | Fuzzy title matching |
-| **AnimeDunya** | MAL-backed; sub, HLS, and subtitles |
-| **AnimeOnsen** | AniList/MAL matching; sub, DASH, and subtitles |
-| **Ani.pm** | Soft-sub and hard-sub variants |
+| Byse | Challenge flow and AES-GCM playback payload |
+| DataSV | Embed URL matcher |
+| FlixCloud | WASM-derived playlist key and AES-CBC stream payload |
+| MegaPlay | Embed matcher and AES-CBC source payload |
+| Nova | AES-128-CBC source payload |
+| Vidmoly | Embed URL matcher |
+| Vidplay | Embed URL matcher |
+| VOE | Obfuscated source payload |
 
 ---
 
@@ -57,7 +58,7 @@ Returns cross-platform ID mappings — MAL, TVDB, TMDB, Kitsu, AniDB, and more.
 GET /episodes/:anilistId
 GET /episodes/:provider[/:provider...]/:anilistId
 ```
-Returns episode lists in a single response with smart background refresh. Pass one or more provider names in the path to filter results — e.g. `/episodes/anizone/anihq/16498` returns only those two. Omit providers to get all of them.
+Returns episode lists in a single response with smart background refresh and in-flight deduplication. Pass one or more provider names in the path to filter results — e.g. `/episodes/animesalt/anihq/16498` returns only those two. Omit providers to get all of them.
 
 ```
 GET /watch/:provider/:anilistId/sub|dub/:provider-:ep
@@ -66,8 +67,103 @@ Returns stream URLs for a specific episode from a specific provider.
 
 ```
 GET /stream/reanime/:id/sub|dub/:ep
+GET /reanime/manifest?url=...&key=...
+GET /stream/animesalt/:episodeSlug/sub|dub
 ```
-302 redirect directly to the HLS stream.
+Direct stream / manifest proxy routes for Reanime and AnimeSalt.
+
+---
+
+## Episode `/download` Endpoint
+
+Resolve direct downloadable video links and quality variants (`1080p`, `720p`, `480p`, `360p`, `sub`/`dub`) with required headers and suggested MP4 filenames (`{AnimeTitle}-EP{Number}-{Quality}.mp4`).
+
+### Provider-scoped Download
+```
+GET /api/:provider/download?episodeId=...&server=...&category=sub|dub
+```
+
+### Unified Fallback Download
+```
+GET /api/download?episodeId=...&provider=...&category=sub|dub
+```
+
+#### Query Parameters
+
+| Parameter | Required | Description |
+|---|---|---|
+| `episodeId` | Yes | Episode ID from `/episodes` (e.g. `watch/animesalt/16498/sub/animesalt-attack-on-titan-1x1`) or episode number when paired with `anilistId`. |
+| `provider` | No | Preferred provider (`anihq`, `reanime`, `anikoto`, `pahenime`, `anipm`, `animesalt`) on `/api/download`. |
+| `category` | No | Audio preference: `sub` or `dub` (defaults to category in `episodeId` or `sub`). |
+| `server` | No | Optional server filter (e.g. `Ravok`, `HD-1`). |
+| `anilistId` | No | AniList ID when passing a short numeric/slug `episodeId` (e.g. `?anilistId=16498&episodeId=1`). |
+
+#### `curl` Examples
+
+```bash
+# Provider-scoped download (AnimeSalt)
+curl "http://localhost:4000/api/animesalt/download?episodeId=watch/animesalt/16498/sub/animesalt-attack-on-titan-1x1&category=sub"
+
+# Unified fallback download (with preferred provider)
+curl "http://localhost:4000/api/download?episodeId=1&anilistId=16498&provider=anihq&category=sub"
+```
+
+#### Example JSON Response
+
+```json
+{
+  "success": true,
+  "data": {
+    "anilistId": 16498,
+    "episode": 1,
+    "episodeId": "watch/animesalt/16498/sub/animesalt-attack-on-titan-1x1",
+    "provider": "animesalt",
+    "category": "sub",
+    "title": "Attack on Titan",
+    "downloads": [
+      {
+        "quality": "1080p",
+        "url": "http://localhost:4000/stream/animesalt/attack-on-titan-1x1/sub?lang=jpn&resource=...",
+        "isM3U8": true,
+        "server": "Ravok",
+        "category": "sub",
+        "language": "Japanese",
+        "bandwidth": 4200000,
+        "headers": {
+          "User-Agent": "Mozilla/5.0 ...",
+          "Referer": "http://localhost:4000/"
+        },
+        "filename": "Attack_on_Titan-EP1-1080p.mp4"
+      },
+      {
+        "quality": "720p",
+        "url": "http://localhost:4000/stream/animesalt/attack-on-titan-1x1/sub?lang=jpn&resource=...",
+        "isM3U8": true,
+        "server": "Ravok",
+        "category": "sub",
+        "language": "Japanese",
+        "bandwidth": 2100000,
+        "headers": {
+          "User-Agent": "Mozilla/5.0 ...",
+          "Referer": "http://localhost:4000/"
+        },
+        "filename": "Attack_on_Titan-EP1-720p.mp4"
+      }
+    ],
+    "subtitles": []
+  }
+}
+```
+
+#### Local MP4 Muxing Endpoint (`server.js`)
+
+```
+GET /download/:anilistId/:episode/:audio
+GET /download?anilistId=...&episode=...&audio=sub|dub&provider=...
+```
+Remuxes streams and soft subtitles into a single playable `.mp4` file using FFmpeg on self-hosted Node.js instances.
+
+---
 
 <a id="reanime-flixcloud-playback"></a>
 ## ReAnime / FlixCloud playback notes
@@ -77,128 +173,32 @@ GET /stream/reanime/:id/sub|dub/:ep
 
 ReAnime uses FlixCloud for some streams. The returned `url` can be a signed HLS master URL, but FlixCloud may return the manifest as a Base64 + XOR payload instead of plaintext `#EXTM3U`.
 
-For those streams, use the returned `playlist_key` or `key` field to decode the master playlist and any child playlists before handing them to an HLS player.
-
-```js
-function decryptFlixManifest(bodyBuffer, playlistKey) {
-  const raw = Buffer.isBuffer(bodyBuffer) ? bodyBuffer : Buffer.from(bodyBuffer);
-  const trimmed = raw.toString("utf8").trim();
-
-  if (trimmed.startsWith("#EXTM3U")) return trimmed;
-
-  const key = Buffer.from(playlistKey, "base64");
-  let payload = Buffer.from(trimmed, "base64");
-  const out = Buffer.alloc(payload.length);
-
-  for (let i = 0; i < payload.length; i++) {
-    out[i] = payload[i] ^ key[i % key.length];
-  }
-
-  const text = out.toString("utf8").trim();
-  if (!text.startsWith("#EXTM3U")) throw new Error("FlixCloud manifest decrypt failed");
-  return text;
-}
-
-function getManifestUrls(m3u8Text) {
-  return m3u8Text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith("#"));
-}
-
-async function fetchAndDecryptFlixManifest(manifestUrl, playlistKey) {
-  const res = await fetch(manifestUrl, {
-    headers: {
-      "User-Agent": "Mozilla/5.0",
-      "Referer": "https://flixcloud.cc/",
-      "Origin": "https://flixcloud.cc"
-    }
-  });
-
-  if (!res.ok) throw new Error(`manifest HTTP ${res.status}`);
-
-  const body = Buffer.from(await res.arrayBuffer());
-  return decryptFlixManifest(body, playlistKey);
-}
-```
-
-`HD-1` commonly uses AES-keyed HLS playlists. `HD-2` commonly uses image-wrapped `.png`/`.webp` segment URLs, so a custom proxy/player may need to unwrap those segment bytes before playback.
-
-For HD-2 style image-wrapped segments, fetch the segment through your proxy, unwrap it, and return it as `video/mp2t`.
-
-```js
-const flixImageSegmentXorKey = Uint8Array.from([
-  157, 42, 241, 71, 179, 142, 92, 112,
-  166, 25, 228, 59, 216, 98, 15, 197
-]);
-
-function unwrapFlixImageSegment(bodyBuffer) {
-  const body = Buffer.isBuffer(bodyBuffer) ? bodyBuffer : Buffer.from(bodyBuffer);
-  let offset = 0;
-  let needsXor = false;
-
-  const isWebp =
-    body.length > 12 &&
-    body[0] === 0x52 &&
-    body[1] === 0x49 &&
-    body[2] === 0x46 &&
-    body[3] === 0x46 &&
-    body[8] === 0x57 &&
-    body[9] === 0x45 &&
-    body[10] === 0x42 &&
-    body[11] === 0x50;
-
-  const isPng =
-    body.length > 8 &&
-    body[0] === 0x89 &&
-    body[1] === 0x50 &&
-    body[2] === 0x4e &&
-    body[3] === 0x47 &&
-    body[4] === 0x0d &&
-    body[5] === 0x0a &&
-    body[6] === 0x1a &&
-    body[7] === 0x0a;
-
-  if (isWebp) {
-    offset = 12;
-    needsXor = body[offset] !== 0x47;
-  } else if (isPng) {
-    offset = 8;
-    needsXor = body[offset] !== 0x47;
-  }
-
-  if (!offset) return { body, unwrapped: false };
-
-  const out = Buffer.from(body.subarray(offset));
-  if (needsXor) {
-    for (let i = 0; i < out.length; i++) {
-      out[i] ^= flixImageSegmentXorKey[i % flixImageSegmentXorKey.length];
-    }
-  }
-
-  return { body: out, unwrapped: true };
-}
-```
-
-The API does not expose a public ReAnime `/proxy` route. If you need direct custom-player playback, use the returned `embed` URL or implement the manifest decode/proxy flow above.
-
-***Removed the ReAnime `/proxy` endpoint since it was unnecessary and did not handle the Flixcloud playback flow anyway.***
+The API also exposes `/reanime/manifest?url=...&key=...` to automatically decode and rewrite FlixCloud playlists, or you can use `playlist_key` / `key` directly in your own proxy/player.
 
 </details>
+
+---
+
+## Performance & Caching
+
+- **Persistent HTTP Keep-Alive Pooling:** Uses an `undici` global connection pool (`keepAliveTimeout: 30s`, `connections: 128`) in Node.js to eliminate repeated TLS handshakes.
+- **Parallel Execution & Strict Timeouts:** Upstream scraper and extractor calls run concurrently via `Promise.allSettled` with strict per-request timeouts (`5s–8s`).
+- **In-Flight Request Deduplication:** Concurrent requests for the same anime mapping, episode list, watch stream, or download metadata share a single upstream fetch.
+- **Shared Redis & Memory Caching:** Static metadata/episodes (including AnimeSalt `4-day` / `345,600s` TTL) and short-TTL ephemeral stream/download links (`60s`) are cached in memory, disk, and Upstash Redis when `CACHE_ENABLED=true`.
 
 ---
 
 ## Self-hosted
 
 ```bash
-git clone https://github.com/walterwhite-69/Anivexa-API
-cd Anivexa-API
+git clone https://github.com/bhimanijay89/7anime_api
+cd 7anime_api
 npm install
 cp .env.example .env
 node server.js
 ```
 
-Runs on Node.js. No build step needed.
+Runs on Node.js (`>= 20`). No build step needed.
 
 ### Environment variables
 
@@ -209,33 +209,11 @@ Copy `.env.example` to `.env` and fill in the values.
 | `CACHE_ENABLED` | `false` | Set to `true` to enable caching (memory + disk + Redis). |
 | `UPSTASH_REDIS_REST_URL` | — | From [upstash.com](https://upstash.com). Only used when `CACHE_ENABLED=true`. |
 | `UPSTASH_REDIS_REST_TOKEN` | — | From [upstash.com](https://upstash.com). Only used when `CACHE_ENABLED=true`. |
-| `DEFAULT_REDIS_TTL` | `900` | Seconds. Fallback expiry for Redis writes when a per-item TTL isn't computed. Most cache entries use their own smart TTLs based on anime status (finished/airing/etc.) — this is just the safety-net default. |
-| `PORT` | `4000` | Local dev server port (`server.js` only — ignored on Vercel/serverless). Change it if `4000` is already in use, then hit `http://localhost:PORT`. |
-On Vercel (or Railway/Render), set these as regular project environment variables instead of committing `.env`.
+| `DEFAULT_REDIS_TTL` | `900` | Seconds. Fallback expiry for Redis writes when a per-item TTL isn't computed. |
+| `PORT` | `4000` | Local dev server port (`server.js` only). |
 
 ---
 
 ## Deploying on Vercel
 
-> ⚠️ **Not recommended.** Vercel runs on shared datacenter IPs that are widely blocked by anime streaming sites. Most providers will fail silently or return errors — the API will technically run but you'll get little to no data back. Use a self-hosted VPS or use railway, render etc etc.
-
----
-
-## Contributing
-
-> **Only request  that self-host their content. No scrapers of third-party sitproviderses.**
-
-Got a provider you'd like added? Open an issue.
-
-This project is community-kept-alive — if it helps you, please:
-
-- ⭐ **Star the repo** so others can find it
-- 🛠️ **Open a PR** if you want to add or fix something
-
----
-
-<div align="center">
-
-hope it helped :3
-
-</div>
+> ⚠️ **Not recommended.** Vercel runs on shared datacenter IPs that are widely blocked by anime streaming sites. Use a self-hosted VPS, Railway, or Render for reliable scraping.

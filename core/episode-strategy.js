@@ -2,20 +2,17 @@ import {
   getAsync, setAsync, isFresh, needsRefresh,
   episodeTTL,
 } from "./smartcache.js";
+import { withTimeout } from "./http.js";
 import { getEpisodes as anihqEpisodes } from "../providers/anihq.js";
 import { getEpisodes as reanimeEpisodes } from "../providers/reanime.js";
 import { getEpisodes as anikotoEpisodes } from "../providers/anikoto.js";
-import { getEpisodes as animeggEpisodes } from "../providers/animegg.js";
-import { getEpisodes as animenosubEpisodes } from "../providers/animenosub.js";
-import { getEpisodes as anizoneEpisodes } from "../providers/anizone.js";
-import { getEpisodes as aniwavesEpisodes } from "../providers/aniwaves.js";
 import { getEpisodes as pahenimeEpisodes } from "../providers/pahenime.js";
-import { getEpisodes as kaaEpisodes    } from "../providers/kickassanime.js";
-import { getEpisodes as animedunyaEpisodes } from "../providers/animedunya.js";
-import { getEpisodes as animeonsenEpisodes } from "../providers/animeonsen.js";
 import { getEpisodes as anipmEpisodes } from "../providers/anipm.js";
+import { getEpisodes as animesaltEpisodes, ANIMESALT_STATIC_TTL } from "../providers/animesalt.js";
+
 const inflight  = new Map();
 const bgRunning = new Set();
+const PROVIDER_TIMEOUT_MS = 20_000;
 
 function dedupe(key, fn) {
   if (inflight.has(key)) return inflight.get(key);
@@ -33,23 +30,27 @@ function bg(key, fn) {
     .finally(() => bgRunning.delete(key));
 }
 
-async function withCache(key, status, fetchFn) {
-  const [ttl, refreshAfter] = episodeTTL(status);
+async function withCache(key, status, fetchFn, customTtl = null) {
+  const [defaultTtl, refreshAfter] = episodeTTL(status);
+  const ttl = customTtl ?? defaultTtl;
   const entry = await getAsync(key);
 
   if (isFresh(entry)) {
     if (needsRefresh(entry)) {
-      bg(key, async () => {
+      bg(key, () => dedupe(`bg:${key}`, async () => {
         const data = await fetchFn();
         await setAsync(key, data, ttl, refreshAfter);
-      });
+        return data;
+      }));
     }
     return entry.data;
   }
 
-  const data = await fetchFn();
-  await setAsync(key, data, ttl, refreshAfter);
-  return data;
+  return dedupe(key, async () => {
+    const data = await fetchFn();
+    await setAsync(key, data, ttl, refreshAfter);
+    return data;
+  });
 }
 
 function orderEpisodeFields(data) {
@@ -69,7 +70,7 @@ function orderEpisodeFields(data) {
 }
 
 async function safe(label, fn) {
-  try   { return { ok: true,  data: orderEpisodeFields(await fn()) }; }
+  try   { return { ok: true,  data: orderEpisodeFields(await withTimeout(fn, PROVIDER_TIMEOUT_MS, `Provider ${label}`)) }; }
   catch (e) { console.error(`[ep:${label}]`, e.message); return { ok: false, error: e.message, stack: e.stack }; }
 }
 
@@ -77,15 +78,9 @@ const PROVIDER_ALIASES = {
   anihq: "anihq",
   reanime:  "reanime",
   anikoto:  "anikoto",
-  animegg:  "animegg",
-  animenosub: "animenosub",
-  anizone: "anizone",
-  aniwaves: "aniwaves",
   pahenime: "pahenime",
-  kaa:    "kaa",
-  animedunya: "animedunya",
-  animeonsen: "animeonsen",
   anipm: "anipm",
+  animesalt: "animesalt",
 };
 
 export function resolveProviders(rawNames) {
@@ -104,15 +99,9 @@ function providerFns(anilistId, status, ctx) {
     anihq: () => withCache(`epv:match4:anihq:${anilistId}`, status, () => anihqEpisodes(anilistId, ctx)),
     reanime:  () => withCache(`epv:match4:reanime:${anilistId}`, status, () => reanimeEpisodes(anilistId, ctx)),
     anikoto:  () => withCache(`epv:match4:anikoto:${anilistId}`, status, () => anikotoEpisodes(anilistId, ctx)),
-    animegg:  () => withCache(`epv:match4:animegg:${anilistId}`, status, () => animeggEpisodes(anilistId, ctx)),
-    animenosub: () => withCache(`epv:match4:animenosub:${anilistId}`, status, () => animenosubEpisodes(anilistId, ctx)),
-    anizone: () => withCache(`epv:match4:anizone:${anilistId}`, status, () => anizoneEpisodes(anilistId, ctx)),
-    aniwaves: () => withCache(`epv:match4:aniwaves:${anilistId}`, status, () => aniwavesEpisodes(anilistId, ctx)),
     pahenime: () => withCache(`epv:match4:pahenime:${anilistId}`, status, () => pahenimeEpisodes(anilistId, ctx)),
-    kaa:    () => withCache(`epv:match4:kaa:${anilistId}`, status, () => kaaEpisodes(anilistId, ctx)),
-    animedunya: () => withCache(`epv:animedunya:${anilistId}`, status, () => animedunyaEpisodes(anilistId, ctx)),
-    animeonsen: () => withCache(`epv:match4:animeonsen:${anilistId}`, status, () => animeonsenEpisodes(anilistId, ctx)),
     anipm: () => withCache(`epv:match3:anipm:${anilistId}`, status, () => anipmEpisodes(anilistId, ctx)),
+    animesalt: () => withCache(`epv:match4:animesalt:${anilistId}`, status, () => animesaltEpisodes(anilistId, ctx), ANIMESALT_STATIC_TTL),
   };
 }
 
@@ -120,12 +109,19 @@ export async function buildFilteredEpisodesWithCache(anilistId, providers, media
   const status = media?.status ?? "RELEASING";
   const ctx  = { media, anizip, maxPages: undefined };
   const fns  = providerFns(anilistId, status, ctx);
+  const names = [...providers];
 
-  const pairs = await Promise.all(
-    [...providers].map(async (name) => {
+  const settled = await Promise.allSettled(
+    names.map(async (name) => {
       const result = await safe(name, fns[name]);
       return [name, result.ok ? result.data : { error: result.error, stack: result.stack }];
     })
+  );
+
+  const pairs = settled.map((res, idx) =>
+    res.status === "fulfilled"
+      ? res.value
+      : [names[idx], { error: res.reason?.message ?? "Unknown error" }]
   );
 
   return Object.fromEntries(pairs);
@@ -135,33 +131,27 @@ export async function buildEpisodesWithCache(anilistId, media, anizip) {
   const status = media?.status ?? "RELEASING";
   const ctx = { media, anizip, maxPages: undefined };
 
-  const [anihq, reanime, anikoto, animegg, animenosub, anizone, aniwaves, pahenime, kaa, animedunya, animeonsen, anipm] = await Promise.all([
-    safe("anihq",      () => withCache(`epv:match4:anihq:${anilistId}`,      status, () => anihqEpisodes(anilistId, ctx))),
-    safe("reanime",    () => withCache(`epv:match4:reanime:${anilistId}`,    status, () => reanimeEpisodes(anilistId, ctx))),
-    safe("anikoto",    () => withCache(`epv:match4:anikoto:${anilistId}`,    status, () => anikotoEpisodes(anilistId, ctx))),
-    safe("animegg",    () => withCache(`epv:match4:animegg:${anilistId}`,    status, () => animeggEpisodes(anilistId, ctx))),
-    safe("animenosub", () => withCache(`epv:match4:animenosub:${anilistId}`, status, () => animenosubEpisodes(anilistId, ctx))),
-    safe("anizone",    () => withCache(`epv:match4:anizone:${anilistId}`,    status, () => anizoneEpisodes(anilistId, ctx))),
-    safe("aniwaves",   () => withCache(`epv:match4:aniwaves:${anilistId}`,   status, () => aniwavesEpisodes(anilistId, ctx))),
-    safe("pahenime",   () => withCache(`epv:match4:pahenime:${anilistId}`, status, () => pahenimeEpisodes(anilistId, ctx))),
-    safe("kaa",        () => withCache(`epv:match4:kaa:${anilistId}`,        status, () => kaaEpisodes(anilistId, ctx))),
-    safe("animedunya", () => withCache(`epv:animedunya:${anilistId}`, status, () => animedunyaEpisodes(anilistId, ctx))),
-    safe("animeonsen", () => withCache(`epv:match4:animeonsen:${anilistId}`, status, () => animeonsenEpisodes(anilistId, ctx))),
-    safe("anipm",      () => withCache(`epv:match3:anipm:${anilistId}`,      status, () => anipmEpisodes(anilistId, ctx))),
-  ]);
+  const entries = [
+    ["anihq",     () => withCache(`epv:match4:anihq:${anilistId}`,     status, () => anihqEpisodes(anilistId, ctx))],
+    ["reanime",   () => withCache(`epv:match4:reanime:${anilistId}`,   status, () => reanimeEpisodes(anilistId, ctx))],
+    ["anikoto",   () => withCache(`epv:match4:anikoto:${anilistId}`,   status, () => anikotoEpisodes(anilistId, ctx))],
+    ["pahenime",  () => withCache(`epv:match4:pahenime:${anilistId}`,  status, () => pahenimeEpisodes(anilistId, ctx))],
+    ["anipm",     () => withCache(`epv:match3:anipm:${anilistId}`,     status, () => anipmEpisodes(anilistId, ctx))],
+    ["animesalt", () => withCache(`epv:match4:animesalt:${anilistId}`, status, () => animesaltEpisodes(anilistId, ctx), ANIMESALT_STATIC_TTL)],
+  ];
 
-  return {
-    anihq:       anihq.ok       ? anihq.data       : { error: anihq.error,       stack: anihq.stack },
-    reanime:     reanime.ok     ? reanime.data     : { error: reanime.error,     stack: reanime.stack },
-    anikoto:     anikoto.ok     ? anikoto.data     : { error: anikoto.error,     stack: anikoto.stack },
-    animegg:     animegg.ok     ? animegg.data     : { error: animegg.error,     stack: animegg.stack },
-    animenosub:  animenosub.ok  ? animenosub.data  : { error: animenosub.error,  stack: animenosub.stack },
-    anizone:     anizone.ok     ? anizone.data     : { error: anizone.error,     stack: anizone.stack },
-    aniwaves:    aniwaves.ok    ? aniwaves.data    : { error: aniwaves.error,    stack: aniwaves.stack },
-    pahenime:    pahenime.ok    ? pahenime.data    : { error: pahenime.error,    stack: pahenime.stack },
-    kaa:         kaa.ok         ? kaa.data         : { error: kaa.error,         stack: kaa.stack },
-    animedunya:  animedunya.ok  ? animedunya.data  : { error: animedunya.error,  stack: animedunya.stack },
-    animeonsen:  animeonsen.ok  ? animeonsen.data  : { error: animeonsen.error,  stack: animeonsen.stack },
-    anipm:       anipm.ok       ? anipm.data       : { error: anipm.error,       stack: anipm.stack },
-  };
+  const settled = await Promise.allSettled(
+    entries.map(async ([name, fn]) => {
+      const result = await safe(name, fn);
+      return [name, result.ok ? result.data : { error: result.error, stack: result.stack }];
+    })
+  );
+
+  return Object.fromEntries(
+    settled.map((res, idx) =>
+      res.status === "fulfilled"
+        ? res.value
+        : [entries[idx][0], { error: res.reason?.message ?? "Unknown error" }]
+    )
+  );
 }

@@ -258,6 +258,192 @@ async function resolveStream3(anilistId, audio, ep) {
   return { title: title2, slug, watchData, stream: streams[0].stream, server: streams[0].server.serverName, servers: uniqueServers, streams, failedServers: decrypted.filter((item) => item.error) };
 }
 __name(resolveStream3, "resolveStream");
+function isAllowedFlixcloudHost(hostname) {
+  const host = String(hostname || "").toLowerCase();
+  return host === "flixcloud.cc" || host.endsWith(".flixcloud.cc");
+}
+
+function b64ToBytes(b64) {
+  const clean = String(b64 || "").replace(/\s+/g, "");
+  const bin = atob(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function decodeFlixcloudManifest(rawBody, keyB64) {
+  const trimmed = String(rawBody || "").replace(/^\uFEFF/, "").trim();
+  if (trimmed.startsWith("#EXTM3U")) {
+    return trimmed;
+  }
+  if (!keyB64) {
+    throw Object.assign(new Error("Missing playlist key for encoded manifest"), { status: 400 });
+  }
+  let cipherBytes;
+  let keyBytes;
+  try {
+    cipherBytes = b64ToBytes(trimmed);
+    keyBytes = b64ToBytes(keyB64);
+  } catch {
+    throw Object.assign(new Error("Invalid Base64 manifest or playlist key"), { status: 400 });
+  }
+  if (!cipherBytes.length || !keyBytes.length) {
+    throw Object.assign(new Error("Empty manifest payload or playlist key"), { status: 400 });
+  }
+  const plainBytes = new Uint8Array(cipherBytes.length);
+  for (let i = 0; i < cipherBytes.length; i++) {
+    plainBytes[i] = cipherBytes[i] ^ keyBytes[i % keyBytes.length];
+  }
+  const decoded = new TextDecoder("utf-8", { fatal: false }).decode(plainBytes).replace(/^\uFEFF/, "").trim();
+  if (!decoded.startsWith("#EXTM3U")) {
+    throw Object.assign(new Error("Decoded manifest is not a valid HLS playlist"), { status: 502 });
+  }
+  return decoded;
+}
+
+function buildManifestProxyUrl(origin, targetUrl, keyB64) {
+  const params = new URLSearchParams({ url: targetUrl });
+  if (keyB64) params.set("key", keyB64);
+  return `${origin}/reanime/manifest?${params.toString()}`;
+}
+
+function rewriteFlixcloudManifest(manifestText, parentUrl, origin, keyB64) {
+  const isMaster = manifestText.includes("#EXT-X-STREAM-INF") || manifestText.includes("#EXT-X-MEDIA:");
+  const lines = manifestText.split(/\r?\n/);
+  const out = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      out.push(rawLine);
+      continue;
+    }
+
+    if (line.startsWith("#EXT-X-KEY:")) {
+      out.push(rawLine.replace(/URI="([^"]+)"/i, (_, uri) => {
+        try {
+          return `URI="${new URL(uri, parentUrl).href}"`;
+        } catch {
+          return `URI="${uri}"`;
+        }
+      }));
+      continue;
+    }
+
+    if (line.startsWith("#EXT-X-MEDIA:") || line.startsWith("#EXT-X-I-FRAME-STREAM-INF:")) {
+      out.push(rawLine.replace(/URI="([^"]+)"/i, (_, uri) => {
+        try {
+          const abs = new URL(uri, parentUrl);
+          if (isAllowedFlixcloudHost(abs.hostname) && (abs.pathname.toLowerCase().endsWith(".m3u8") || line.startsWith("#EXT-X-MEDIA:"))) {
+            return `URI="${buildManifestProxyUrl(origin, abs.href, keyB64)}"`;
+          }
+          return `URI="${abs.href}"`;
+        } catch {
+          return `URI="${uri}"`;
+        }
+      }));
+      continue;
+    }
+
+    if (line.startsWith("#EXT-X-MAP:")) {
+      out.push(rawLine.replace(/URI="([^"]+)"/i, (_, uri) => {
+        try {
+          return `URI="${new URL(uri, parentUrl).href}"`;
+        } catch {
+          return `URI="${uri}"`;
+        }
+      }));
+      continue;
+    }
+
+    if (line.startsWith("#")) {
+      out.push(rawLine);
+      continue;
+    }
+
+    try {
+      const abs = new URL(line, parentUrl);
+      if (isMaster && isAllowedFlixcloudHost(abs.hostname)) {
+        out.push(buildManifestProxyUrl(origin, abs.href, keyB64));
+      } else {
+        out.push(abs.href);
+      }
+    } catch {
+      out.push(rawLine);
+    }
+  }
+
+  return out.join("\n");
+}
+
+async function handleManifest3(requestUrl) {
+  const targetParam = requestUrl.searchParams.get("url");
+  const keyParam = requestUrl.searchParams.get("key") || "";
+  if (!targetParam) {
+    return json3({ error: "Missing required url parameter" }, 400);
+  }
+
+  let targetUrl;
+  try {
+    targetUrl = new URL(targetParam);
+  } catch {
+    return json3({ error: "Invalid manifest URL" }, 400);
+  }
+
+  if (targetUrl.protocol !== "https:" || !isAllowedFlixcloudHost(targetUrl.hostname)) {
+    return json3({ error: "Manifest host not allowed" }, 403);
+  }
+
+  let res;
+  try {
+    res = await fetch(targetUrl.href, {
+      headers: { ...H, Referer: `${FLIX}/` },
+      redirect: "manual",
+      signal: AbortSignal.timeout(15000)
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      if (!loc) return json3({ error: "Upstream redirect missing location" }, 502);
+      const nextUrl = new URL(loc, targetUrl.href);
+      if (nextUrl.protocol !== "https:" || !isAllowedFlixcloudHost(nextUrl.hostname)) {
+        return json3({ error: "Redirected host not allowed" }, 403);
+      }
+      res = await fetch(nextUrl.href, {
+        headers: { ...H, Referer: `${FLIX}/` },
+        redirect: "manual",
+        signal: AbortSignal.timeout(15000)
+      });
+      targetUrl = nextUrl;
+    }
+  } catch (err) {
+    const isTimeout = err?.name === "TimeoutError" || err?.name === "AbortError";
+    return json3({ error: isTimeout ? "Upstream manifest request timed out" : "Failed to fetch upstream manifest" }, isTimeout ? 504 : 502);
+  }
+
+  if (!res.ok) {
+    const status = res.status === 401 || res.status === 403 || res.status === 410 ? res.status : 502;
+    return json3({ error: `Upstream manifest returned HTTP ${res.status}` }, status);
+  }
+
+  const rawBody = await res.text();
+  let decoded;
+  try {
+    decoded = decodeFlixcloudManifest(rawBody, keyParam);
+  } catch (err) {
+    return json3({ error: err.message }, err.status ?? 502);
+  }
+
+  const rewritten = rewriteFlixcloudManifest(decoded, targetUrl.href, requestUrl.origin, keyParam);
+  return new Response(rewritten, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+      "Access-Control-Allow-Origin": "*",
+      "Cache-Control": "no-store"
+    }
+  });
+}
+
 async function handleWatch3(anilistId, audio, epNum, origin) {
   if (audio !== "sub" && audio !== "dub") return json3({ error: "audio must be sub or dub" }, 400);
   const ep = parseInt(epNum);
@@ -266,27 +452,34 @@ async function handleWatch3(anilistId, audio, epNum, origin) {
   try {
     resolved = await resolveStream3(anilistId, audio, ep);
   } catch (e) {
-    return json3({ error: e.message, "Raw-ERROR": e.rawBody ?? null, stack: e.stack }, e.status ?? 500);
+    return json3({ error: e.message }, e.status ?? 500);
   }
   const { title: title2, slug, watchData, stream, server, servers, streams, failedServers } = resolved;
   const seenStreamUrls = new Set();
-  const cleanStreams = streams.map(({ server: source, stream: item, index }) => ({
-    server: source.serverName,
-    audio: source.dataType,
-    index,
-    url: item.url,
-    type: "hls",
-    embed: source.dataLink,
-    key: item.key ?? null,
-    playlist_key: item.playlist_key ?? item.key ?? null,
-    subtitles: item.subtitles ?? [],
-    thumbnails_vtt: item.thumbnails_vtt ?? null,
-    video_title: item.video_title ?? null,
-    intro: item.intro_chapter ?? null,
-    outro: item.outro_chapter ?? null
-  })).filter((item) => {
-    if (seenStreamUrls.has(item.url)) return false;
-    seenStreamUrls.add(item.url);
+  const cleanStreams = streams.map(({ server: source, stream: item, index }) => {
+    const playlistKey = item.playlist_key ?? item.key ?? null;
+    const playableUrl = playlistKey && origin
+      ? buildManifestProxyUrl(origin, item.url, playlistKey)
+      : item.url;
+    return {
+      server: source.serverName,
+      audio: source.dataType,
+      index,
+      url: playableUrl,
+      raw_url: item.url,
+      type: "hls",
+      embed: source.dataLink,
+      key: item.key ?? null,
+      playlist_key: playlistKey,
+      subtitles: item.subtitles ?? [],
+      thumbnails_vtt: item.thumbnails_vtt ?? null,
+      video_title: item.video_title ?? null,
+      intro: item.intro_chapter ?? null,
+      outro: item.outro_chapter ?? null
+    };
+  }).filter((item) => {
+    if (seenStreamUrls.has(item.raw_url)) return false;
+    seenStreamUrls.add(item.raw_url);
     return true;
   });
   const embeds = servers.map((s) => ({ name: s.serverName, type: s.dataType, url: s.dataLink }));
@@ -296,7 +489,7 @@ async function handleWatch3(anilistId, audio, epNum, origin) {
     ep,
     audio,
     server,
-    stream_url: stream.url,
+    stream_url: cleanStreams[0]?.url ?? stream.url,
     streams: cleanStreams,
     subtitles: stream.subtitles,
     thumbnails_vtt: stream.thumbnails_vtt,
@@ -313,7 +506,7 @@ async function handleWatch3(anilistId, audio, epNum, origin) {
   });
 }
 __name(handleWatch3, "handleWatch");
-async function handleStream3(anilistId, audio, epNum) {
+async function handleStream3(anilistId, audio, epNum, origin) {
   if (audio !== "sub" && audio !== "dub") return json3({ error: "audio must be sub or dub" }, 400);
   const ep = parseInt(epNum);
   if (isNaN(ep)) return json3({ error: `Invalid episode: ${epNum}` }, 400);
@@ -321,12 +514,16 @@ async function handleStream3(anilistId, audio, epNum) {
   try {
     resolved = await resolveStream3(anilistId, audio, ep);
   } catch (e) {
-    return json3({ error: e.message, "Raw-ERROR": e.rawBody ?? null, stack: e.stack }, e.status ?? 500);
+    return json3({ error: e.message }, e.status ?? 500);
   }
+  const playlistKey = resolved.stream.playlist_key ?? resolved.stream.key ?? null;
+  const locationUrl = playlistKey && origin
+    ? buildManifestProxyUrl(origin, resolved.stream.url, playlistKey)
+    : resolved.stream.url;
   return new Response(null, {
     status: 302,
     headers: {
-      "Location": resolved.stream.url,
+      "Location": locationUrl,
       "Access-Control-Allow-Origin": "*",
       "Cache-Control": "no-store"
     }
@@ -343,15 +540,16 @@ var reanime_default = {
     try {
       let m;
       if (path === "/healthz") return json3({ status: "ok", provider: "reanime" });
+      if (path === "/manifest") return await handleManifest3(url);
       m = path.match(/^\/episodes\/(\d+)$/);
       if (m) return await handleEpisodes3(m[1], url);
       m = path.match(/^\/watch\/(\d+)\/(sub|dub)\/(\d+)$/);
       if (m) return await handleWatch3(m[1], m[2], m[3], url.origin);
       m = path.match(/^\/stream\/(\d+)\/(sub|dub)\/(\d+)$/);
-      if (m) return await handleStream3(m[1], m[2], m[3]);
-      return json3({ error: "Not found", routes: ["GET /episodes/:anilistId", "GET /watch/:anilistId/sub|dub/:ep", "GET /stream/:anilistId/sub|dub/:ep"] }, 404);
+      if (m) return await handleStream3(m[1], m[2], m[3], url.origin);
+      return json3({ error: "Not found", routes: ["GET /episodes/:anilistId", "GET /watch/:anilistId/sub|dub/:ep", "GET /stream/:anilistId/sub|dub/:ep", "GET /reanime/manifest"] }, 404);
     } catch (err) {
-      return json3({ error: err.message, "Raw-ERROR": err.rawBody ?? null, ...err.debug ? { debug: err.debug } : {}, stack: err.stack }, 500);
+      return json3({ error: err.message }, err.status ?? 500);
     }
   }
 };

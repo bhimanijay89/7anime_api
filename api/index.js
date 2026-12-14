@@ -1,4 +1,7 @@
 import worker from "../index.js";
+import { initHttpKeepAlive } from "../core/http.js";
+
+initHttpKeepAlive();
 
 export default async function handler(req, res) {
   const host = req.headers["host"] ?? "localhost";

@@ -4,6 +4,7 @@ import { readFileSync, existsSync, unlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path, { dirname, join } from "node:path";
 import worker from "./index.js";
+import { initHttpKeepAlive } from "./core/http.js";
 import {
   generateEpisodeMp4,
   serveMp4File,
@@ -191,6 +192,8 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: err.message }));
   }
 });
+
+initHttpKeepAlive();
 
 server.listen(PORT, () => {
   console.log(`7Anime dev server → http://localhost:${PORT}`);

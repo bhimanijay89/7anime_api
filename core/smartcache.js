@@ -48,6 +48,9 @@ function decodeEntry(raw) {
 
 async function redisCommand(command) {
   if (!REDIS_ENABLED || typeof fetch !== "function") return null;
+  const signal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+    ? AbortSignal.timeout(3000)
+    : undefined;
   const res = await fetch(UPSTASH_REDIS_REST_URL, {
     method: "POST",
     headers: {
@@ -55,6 +58,7 @@ async function redisCommand(command) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify(command),
+    ...(signal ? { signal } : {}),
   }).catch(() => null);
   if (!res?.ok) return null;
   const json = await res.json().catch(() => null);
