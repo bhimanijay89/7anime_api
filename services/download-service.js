@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { downloadHlsToMp4, downloadDirectMp4, probeMedia } from "./media-processor.js";
 import { discoverSubtitles, downloadSubtitleTrack, muxSubtitlesIntoMp4 } from "./subtitle-service.js";
+import { getMedia } from "../core/anilist.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -40,8 +41,9 @@ export async function resolveProviderStream(provider, anilistId, episode, audio,
       }
     }
     const watchObj = new URL(watchPath, baseUrl);
-    if (provider === "animesalt") {
-      watchObj.searchParams.set("lang", lang || "hin");
+    const effectiveLang = provider === "animesalt" ? (lang || "hin") : "";
+    if (effectiveLang) {
+      watchObj.searchParams.set("lang", effectiveLang);
     }
     const res = await fetch(watchObj.toString(), { signal: AbortSignal.timeout(45000) });
     if (!res.ok) {
@@ -72,7 +74,7 @@ export async function resolveProviderStream(provider, anilistId, episode, audio,
 
     const streamUrl = primary.url;
     const isSettlar = provider === "anipm" || streamUrl.includes("settlar.io");
-    const isHls = primary.type === "hls" || streamUrl.includes(".m3u8") || isSettlar;
+    const isHls = primary.type === "hls" || streamUrl.includes(".m3u8") || streamUrl.includes("/stream/animesalt/") || isSettlar;
     const referer = primary.referer || (isSettlar ? "https://embed.settlar.io/" : "");
 
     return {
@@ -81,6 +83,8 @@ export async function resolveProviderStream(provider, anilistId, episode, audio,
       type: isHls ? "hls" : "mp4",
       referer,
       isSettlar,
+      lang: primary.languageCode || effectiveLang || data.defaultLanguage || "",
+      animeTitle: data.anime || data.title || "",
       server: primary.server || provider,
       subtitles: primary.subtitles || data.subtitles || [],
       watchData: data
@@ -109,21 +113,26 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
 
   const errors = [];
 
-  // Check if a valid cached MP4 file already exists in temp dir
-  const cacheKey = `ep_${anilistId}_${episode}_${audio}`;
-  const existingFiles = fs.readdirSync(DOWNLOAD_TEMP_DIR).filter((f) => f.startsWith(cacheKey) && f.endsWith(".mp4"));
+  const normalizedLang = String(lang || (preferredProvider === "animesalt" ? "hin" : "")).trim().toLowerCase();
+  const cacheKey = `ep_${anilistId}_${episode}_${audio}${preferredProvider ? `_${preferredProvider}` : ""}${normalizedLang ? `_${normalizedLang}` : ""}`;
+  const existingFiles = fs.readdirSync(DOWNLOAD_TEMP_DIR).filter((f) => f.startsWith(`${cacheKey}_`) && f.endsWith(".mp4"));
   for (const existing of existingFiles) {
     const fullPath = path.join(DOWNLOAD_TEMP_DIR, existing);
     const probe = await probeMedia(fullPath);
     if (probe.isValid) {
-      // If user requested sub audio, ensure cached file has subtitles embedded if available
-      if (audio === "sub" && !probe.hasSubtitles && !options.reuseNoSubCache) {
+      // If user requested sub audio (and not a dub/multi-audio animesalt file without subtitles), check subtitle embedding
+      const hasLangOverride = Boolean(preferredProvider === "animesalt" || normalizedLang);
+      if (audio === "sub" && !hasLangOverride && !probe.hasSubtitles && !options.reuseNoSubCache) {
         console.log(`[DownloadService] Cached MP4 for ${cacheKey} lacks subtitles; re-resolving with subtitle muxing...`);
       } else {
+        const media = await getMedia(anilistId).catch(() => null);
+        const animeTitle = media?.title?.english || media?.title?.romaji || "";
         console.log(`[DownloadService] Reusing existing validated MP4 for ${cacheKey}: ${existing}`);
         return {
           filePath: fullPath,
-          provider: existing.split("_")[4] || "cached",
+          provider: preferredProvider || existing.split("_")[4] || "cached",
+          lang: normalizedLang,
+          animeTitle,
           probe,
           cached: true
         };
@@ -161,6 +170,7 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
         result = await downloadHlsToMp4(stream.streamUrl, {
           referer: stream.referer,
           isSettlar: stream.isSettlar,
+          lang: stream.lang || normalizedLang,
           signal,
           onProgress
         }, targetFile);
@@ -219,10 +229,14 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
           }
         }
 
+        const media = stream.animeTitle ? null : await getMedia(anilistId).catch(() => null);
+        const animeTitle = stream.animeTitle || media?.title?.english || media?.title?.romaji || "";
         console.log(`[DownloadService] Successfully produced valid MP4 using provider: ${provider}! (Duration: ${result.probe.duration}s, Codecs: ${result.probe.video?.codec}/${result.probe.audio?.codec}, Subtitles: ${result.probe.subtitles?.length || 0})`);
         return {
           filePath: targetFile,
           provider,
+          lang: stream.lang || normalizedLang,
+          animeTitle,
           probe: result.probe,
           cached: false
         };

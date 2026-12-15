@@ -1213,7 +1213,8 @@
     const isServer2 = autoPlayState?.activeServer === 2;
     const lang = isServer2 ? (autoPlayState.activeLangCode || window.activeAnimeSaltLang || "hin") : "";
     const extra = isServer2 ? `&provider=animesalt&lang=${encodeURIComponent(lang)}` : "";
-    window.location.href = `/download?anilistId=${id}&episode=${ep}&audio=${audio}${extra}&filename=anime_${id}_ep${ep}_${audio}.mp4`;
+    const nameSuffix = isServer2 ? `-${lang.toUpperCase()}` : `_${audio}`;
+    window.location.href = `/download?anilistId=${id}&episode=${ep}&audio=${audio}${extra}&filename=anime_${id}-EP${ep}${nameSuffix}.mp4`;
   }
 
   function openDownloadModal(providerKey) {
@@ -1227,18 +1228,21 @@
     const id = document.getElementById("anilistId").value || "anime";
     const ep = document.getElementById("epNum").value || "1";
     const audio = document.getElementById("audioSelect").value || "sub";
-    const filenameBase = `${providerKey}_anilist_${id}_ep${ep}_${audio}`;
+    const saltCode = providerKey === "animesalt"
+      ? (window.activeAnimeSaltLang || getDefaultLangCode(data) || "hin")
+      : "";
+    const filenameBase = saltCode
+      ? `${providerKey}_anilist_${id}-EP${ep}-${saltCode.toUpperCase()}`
+      : `${providerKey}_anilist_${id}_ep${ep}_${audio}`;
 
     modalTitle.innerText = `⬇️ Download Options — ${providerKey} (Ep ${ep} ${audio.toUpperCase()})`;
 
     let html = "";
 
     // Section 1: Browser Direct Video Download
-    const saltLang = providerKey === "animesalt"
-      ? `&lang=${encodeURIComponent(window.activeAnimeSaltLang || getDefaultLangCode(data) || "hin")}`
-      : "";
+    const saltLang = saltCode ? `&lang=${encodeURIComponent(saltCode)}` : "";
     const downloadUrl = `/download?anilistId=${id}&episode=${ep}&audio=${audio}&provider=${providerKey}${saltLang}&filename=${filenameBase}.mp4`;
-    const directUrlFallback = `/download?url=${encodeURIComponent(data.streamUrl)}&filename=${filenameBase}.mp4&provider=${providerKey}`;
+    const directUrlFallback = `/download?url=${encodeURIComponent(data.streamUrl)}&filename=${filenameBase}.mp4&provider=${providerKey}${saltLang}`;
 
     html += `
       <div class="modal-section">

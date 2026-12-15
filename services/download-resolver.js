@@ -38,8 +38,8 @@ const PROVIDER_HANDLERS = {
 };
 
 const DOWNLOAD_CACHE_TTL = 60_000;
-const MASTER_FETCH_TIMEOUT_MS = 6000;
-const PROVIDER_FETCH_TIMEOUT_MS = 12_000;
+const MASTER_FETCH_TIMEOUT_MS = 8000;
+const PROVIDER_FETCH_TIMEOUT_MS = 18_000;
 const downloadInflight = new Map();
 
 function sanitizeFilenamePart(value, fallback = "Anime") {
@@ -50,12 +50,15 @@ function sanitizeFilenamePart(value, fallback = "Anime") {
   return cleaned || fallback;
 }
 
-function buildFilename(animeTitle, epNumber, quality, isM3U8 = true) {
+function buildFilename(animeTitle, epNumber, quality, isM3U8 = true, langCode = "") {
   const titlePart = sanitizeFilenamePart(animeTitle, "Anime");
   const epPart = epNumber !== null && epNumber !== undefined ? String(epNumber) : "1";
+  const langPart = langCode ? sanitizeFilenamePart(String(langCode).toUpperCase(), "") : "";
   const qualityPart = sanitizeFilenamePart(quality || "auto", "auto");
   void isM3U8;
-  return `${titlePart}-EP${epPart}-${qualityPart}.mp4`;
+  return langPart
+    ? `${titlePart}-EP${epPart}-${langPart}-${qualityPart}.mp4`
+    : `${titlePart}-EP${epPart}-${qualityPart}.mp4`;
 }
 
 function qualityRank(quality) {
@@ -362,11 +365,14 @@ async function resolveProviderDownloads(provider, anilistId, category, episodeTo
   let directStreams = streams.filter(
     (s) => s && s.type !== "embed" && typeof s.url === "string" && /^https?:\/\//i.test(s.url)
   );
+  const resolvedLangCode = provider === "animesalt"
+    ? String(lang || watchData.defaultLanguage || "hin").trim().toLowerCase()
+    : "";
   if (provider === "animesalt" && directStreams.length > 1) {
-    const targetLang = (lang || watchData.defaultLanguage || "hin").toLowerCase();
-    const matched = directStreams.filter(
-      (s) => String(s.languageCode || "").toLowerCase() === targetLang || s.isActive
+    const byCode = directStreams.filter(
+      (s) => String(s.languageCode || "").toLowerCase() === resolvedLangCode
     );
+    const matched = byCode.length ? byCode : directStreams.filter((s) => s.isActive);
     if (matched.length) directStreams = matched;
   }
 
@@ -405,6 +411,7 @@ async function resolveProviderDownloads(provider, anilistId, category, episodeTo
         ...(s.referer ? { Referer: s.referer } : {}),
       };
       const isMp4 = s.type === "mp4" || /\.mp4(?:$|\?)/i.test(s.url);
+      const itemLangCode = s.languageCode || resolvedLangCode || "";
       if (isMp4) {
         const quality = inferQualityFromLabel(s.quality || s.label, "auto");
         return [{
@@ -414,8 +421,9 @@ async function resolveProviderDownloads(provider, anilistId, category, episodeTo
           server: s.server || provider,
           category,
           ...(s.language ? { language: s.language } : {}),
+          ...(itemLangCode ? { languageCode: itemLangCode } : {}),
           headers,
-          filename: buildFilename(resolvedTitle, epNum, quality, false),
+          filename: buildFilename(resolvedTitle, epNum, quality, false, itemLangCode),
         }];
       }
 
@@ -429,9 +437,10 @@ async function resolveProviderDownloads(provider, anilistId, category, episodeTo
           server: s.server || provider,
           category,
           ...(s.language ? { language: s.language } : {}),
+          ...(itemLangCode ? { languageCode: itemLangCode } : {}),
           ...(v.bandwidth ? { bandwidth: v.bandwidth } : {}),
           headers,
-          filename: buildFilename(resolvedTitle, epNum, v.quality, true),
+          filename: buildFilename(resolvedTitle, epNum, v.quality, true, itemLangCode),
         }));
       }
 
@@ -443,9 +452,10 @@ async function resolveProviderDownloads(provider, anilistId, category, episodeTo
         server: s.server || provider,
         category,
         ...(s.language ? { language: s.language } : {}),
+        ...(itemLangCode ? { languageCode: itemLangCode } : {}),
         ...(s.wrappedFormat ? { wrappedFormat: s.wrappedFormat, wrapperOffsets: s.wrapperOffsets } : {}),
         headers,
-        filename: buildFilename(resolvedTitle, epNum, fallbackQuality, true),
+        filename: buildFilename(resolvedTitle, epNum, fallbackQuality, true, itemLangCode),
       }];
     })
   );
@@ -477,6 +487,7 @@ async function resolveProviderDownloads(provider, anilistId, category, episodeTo
     episodeId: `watch/${provider}/${anilistId}/${category}/${provider}-${token}`,
     provider,
     category,
+    ...(resolvedLangCode ? { defaultLanguage: watchData.defaultLanguage || resolvedLangCode, language: resolvedLangCode } : {}),
     title: resolvedTitle,
     downloads: rawDownloads,
     subtitles: Array.isArray(watchData.subtitles) ? watchData.subtitles : [],

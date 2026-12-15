@@ -981,7 +981,7 @@ function mediaResponse(body, status = 200, headers = {}) {
       "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
       "Access-Control-Allow-Headers": "Range, Origin, Accept",
       "Access-Control-Expose-Headers": "Content-Length, Content-Range, Content-Type, Accept-Ranges",
-      "Cache-Control": "private, max-age=30",
+      "Cache-Control": status >= 400 ? "no-store, no-cache, must-revalidate" : "private, max-age=30",
       ...headers,
     },
   });

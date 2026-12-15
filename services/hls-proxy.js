@@ -36,7 +36,10 @@ function corsHeaders(extra = {}) {
 function jsonError(message, status = 400) {
   return new Response(JSON.stringify({ success: false, error: message }), {
     status,
-    headers: corsHeaders({ "Content-Type": "application/json" }),
+    headers: corsHeaders({
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+    }),
   });
 }
 

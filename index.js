@@ -21,7 +21,7 @@ function json(data, status = 200) {
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
-      "Cache-Control": "public, max-age=300",
+      "Cache-Control": status >= 400 ? "no-store, no-cache, must-revalidate" : "public, max-age=300",
     },
   });
 }

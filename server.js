@@ -18,9 +18,22 @@ import {
 } from "./services/media-processor.js";
 
 const PORT  = Number(process.env.PORT) || 4000;
+const HOST  = process.env.HOST || "0.0.0.0";
 const BASE  = process.env.BASE_PATH ?? "";
 const API_VERSION = "2.3";
 const __dir = dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Resolves the public origin behind Railway / reverse proxies (equivalent to trust proxy = 1)
+ * so generated URLs inherit https:// and the external hostname cleanly.
+ */
+function resolveExternalOrigin(req) {
+  const protoHeader = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  const proto = protoHeader === "https" || protoHeader === "http" ? protoHeader : "http";
+  const forwardedHost = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
+  const host = forwardedHost || req.headers["host"] || `localhost:${PORT}`;
+  return `${proto}://${host}`;
+}
 
 const STATIC = {
   "/":            { file: "docs/landing.html", mime: "text/html" },
@@ -51,9 +64,9 @@ function serveStatic(res, entry) {
 }
 
 async function nodeToRequest(req) {
-  const host     = req.headers["host"] ?? `localhost:${PORT}`;
+  const origin   = resolveExternalOrigin(req);
   const stripped = BASE && req.url.startsWith(BASE) ? req.url.slice(BASE.length) || "/" : req.url;
-  const url      = `http://${host}${stripped}`;
+  const url      = `${origin}${stripped}`;
 
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
@@ -69,7 +82,7 @@ async function nodeToRequest(req) {
 
 async function handleDownload(req, res) {
   try {
-    const parsedUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+    const parsedUrl = new URL(req.url, resolveExternalOrigin(req));
     const pathname = parsedUrl.pathname;
 
     let anilistId = parsedUrl.searchParams.get("anilistId") || parsedUrl.searchParams.get("id");
@@ -91,22 +104,27 @@ async function handleDownload(req, res) {
 
     // Mode 1: Smart Provider Download with Fallback (when anilistId is present)
     if (anilistId) {
-      const cleanBase = (filename || `anime_${anilistId}_ep${episode}_${audio}`)
-        .replace(/[^a-zA-Z0-9_\-.]/g, "_")
-        .replace(/\.mp4$/i, "");
-      const outputFilename = `${cleanBase}.mp4`;
-
       const abortController = new AbortController();
       req.on("close", () => abortController.abort());
 
-      console.log(`[Server] Initiating smart MP4 download for AniList: ${anilistId}, Ep: ${episode}, Audio: ${audio}, Preferred: ${provider || "default priority"}`);
+      console.log(`[Server] Initiating smart MP4 download for AniList: ${anilistId}, Ep: ${episode}, Audio: ${audio}, Lang: ${lang || "default"}, Preferred: ${provider || "default priority"}`);
 
       const result = await generateEpisodeMp4(anilistId, episode, audio, {
         preferredProvider: provider,
         lang,
         signal: abortController.signal,
-        baseUrl: `http://localhost:${PORT}`
+        baseUrl: `http://127.0.0.1:${PORT}`
       });
+
+      const resolvedLang = (result.lang || lang || "").toUpperCase();
+      const resHeight = result.probe?.video?.height ? `${result.probe.video.height}p` : "1080p";
+      const defaultName = result.animeTitle
+        ? `${result.animeTitle}-EP${episode}${resolvedLang ? `-${resolvedLang}` : ""}-${resHeight}`
+        : `anime_${anilistId}-EP${episode}${resolvedLang ? `-${resolvedLang}` : ""}-${resHeight}`;
+      const cleanBase = (filename || defaultName)
+        .replace(/[^a-zA-Z0-9_\-.]/g, "_")
+        .replace(/\.mp4$/i, "");
+      const outputFilename = `${cleanBase}.mp4`;
 
       return serveMp4File(req, res, result.filePath, outputFilename);
     }
@@ -123,13 +141,14 @@ async function handleDownload(req, res) {
       req.on("close", () => abortController.abort());
 
       const isSettlar = (provider === "anipm") || streamUrl.includes("settlar.io");
-      const isHls = streamUrl.includes(".m3u8") || isSettlar;
+      const isHls = streamUrl.includes(".m3u8") || streamUrl.includes("/stream/animesalt/") || isSettlar;
 
       let result;
       if (isHls) {
         result = await downloadHlsToMp4(streamUrl, {
           referer: referer || (isSettlar ? "https://embed.settlar.io/" : ""),
           isSettlar,
+          lang,
           signal: abortController.signal
         }, targetPath);
       } else {
@@ -197,6 +216,6 @@ const server = http.createServer(async (req, res) => {
 
 initHttpKeepAlive();
 
-server.listen(PORT, () => {
-  console.log(`7Anime dev server → http://localhost:${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`7Anime server → http://${HOST}:${PORT}`);
 });
