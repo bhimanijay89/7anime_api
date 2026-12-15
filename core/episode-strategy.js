@@ -8,6 +8,7 @@ import { getEpisodes as anikotoEpisodes } from "../providers/anikoto.js";
 import { getEpisodes as pahenimeEpisodes } from "../providers/pahenime.js";
 import { getEpisodes as anipmEpisodes } from "../providers/anipm.js";
 import { getEpisodes as animesaltEpisodes, ANIMESALT_STATIC_TTL } from "../providers/animesalt.js";
+import { getEpisodes as nxshaEpisodes, NXSHA_STATIC_TTL } from "../providers/nxsha.js";
 
 const inflight  = new Map();
 const bgRunning = new Set();
@@ -15,6 +16,7 @@ const PROVIDER_TIMEOUT_MS = 20_000;
 
 export const SERVER1_PROVIDERS = ["anipm", "pahenime", "anikoto", "anihq"];
 export const SERVER2_PROVIDER = "animesalt";
+export const SERVER2_PROVIDERS = ["animesalt", "nxsha"];
 
 function dedupe(key, fn) {
   if (inflight.has(key)) return inflight.get(key);
@@ -83,6 +85,7 @@ const PROVIDER_ALIASES = {
   paheanime: "pahenime",
   anipm: "anipm",
   animesalt: "animesalt",
+  nxsha: "nxsha",
 };
 
 export function resolveProviders(rawNames) {
@@ -103,12 +106,15 @@ function providerFns(anilistId, status, ctx) {
     pahenime: () => withCache(`epv:match4:pahenime:${anilistId}`, status, () => pahenimeEpisodes(anilistId, ctx)),
     anipm: () => withCache(`epv:match3:anipm:${anilistId}`, status, () => anipmEpisodes(anilistId, ctx)),
     animesalt: () => withCache(`epv:match4:animesalt:${anilistId}`, status, () => animesaltEpisodes(anilistId, ctx), ANIMESALT_STATIC_TTL),
+    nxsha: () => ctx?.tmdbId
+      ? nxshaEpisodes(anilistId, ctx)
+      : withCache(`epv:match4:nxsha:${anilistId}`, status, () => nxshaEpisodes(anilistId, ctx), NXSHA_STATIC_TTL),
   };
 }
 
-export async function buildFilteredEpisodesWithCache(anilistId, providers, media, anizip) {
+export async function buildFilteredEpisodesWithCache(anilistId, providers, media, anizip, extraCtx = {}) {
   const status = media?.status ?? "RELEASING";
-  const ctx  = { media, anizip, maxPages: undefined };
+  const ctx  = { media, anizip, maxPages: undefined, ...extraCtx };
   const fns  = providerFns(anilistId, status, ctx);
   const names = [...providers];
 
@@ -138,6 +144,7 @@ export async function buildEpisodesWithCache(anilistId, media, anizip) {
     ["pahenime",  () => withCache(`epv:match4:pahenime:${anilistId}`,  status, () => pahenimeEpisodes(anilistId, ctx))],
     ["anipm",     () => withCache(`epv:match3:anipm:${anilistId}`,     status, () => anipmEpisodes(anilistId, ctx))],
     ["animesalt", () => withCache(`epv:match4:animesalt:${anilistId}`, status, () => animesaltEpisodes(anilistId, ctx), ANIMESALT_STATIC_TTL)],
+    ["nxsha",     () => withCache(`epv:match4:nxsha:${anilistId}`,     status, () => nxshaEpisodes(anilistId, ctx), NXSHA_STATIC_TTL)],
   ];
 
   const settled = await Promise.allSettled(

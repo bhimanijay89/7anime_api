@@ -5,6 +5,7 @@ import {
   buildFilteredEpisodesWithCache,
   SERVER1_PROVIDERS,
   SERVER2_PROVIDER,
+  SERVER2_PROVIDERS,
 } from "../core/episode-strategy.js";
 import { buildHlsProxyUrl } from "./hls-proxy.js";
 import anihqHandler from "../providers/anihq.js";
@@ -12,6 +13,7 @@ import anikotoHandler from "../providers/anikoto.js";
 import pahenimeHandler from "../providers/pahenime.js";
 import anipmHandler from "../providers/anipm.js";
 import animesaltHandler, { getEpisodes as getAnimesaltEpisodes } from "../providers/animesalt.js";
+import nxshaHandler from "../providers/nxsha.js";
 
 const WINNER_TTL = 4 * 24 * 60 * 60 * 1000; // 345,600s (4 days)
 const STEP_TIMEOUT_MS = 18_000;
@@ -25,6 +27,7 @@ const HANDLERS = {
   anikoto: anikotoHandler,
   anihq: anihqHandler,
   animesalt: animesaltHandler,
+  nxsha: nxshaHandler,
 };
 
 function attachProxiedUrls(streams, origin) {
@@ -67,34 +70,48 @@ async function setWinningProvider(anilistId, category, provider) {
   await setAsync(key, provider, WINNER_TTL);
 }
 
-async function trySingleProvider(provider, anilistId, epNum, category, origin, media, lang = "", stepTimeoutMs = STEP_TIMEOUT_MS) {
+async function trySingleProvider(provider, anilistId, epNum, category, origin, media, lang = "", stepTimeoutMs = STEP_TIMEOUT_MS, extraOpts = {}) {
   const handler = HANDLERS[provider];
   if (!handler) throw new Error(`Unknown provider: ${provider}`);
 
-  const pData = provider === "animesalt"
-    ? await withTimeout(
-        () => getAnimesaltEpisodes(anilistId, { media, skipAudioProbe: true }),
-        stepTimeoutMs,
-        `${provider} episodes`
-      )
-    : (await withTimeout(
-        () => buildFilteredEpisodesWithCache(anilistId, new Set([provider]), media, null),
-        stepTimeoutMs,
-        `${provider} episodes`
-      ))?.[provider];
-  if (!pData || pData.error) {
-    throw new Error(pData?.error || `${provider} returned no episode data`);
+  let targetEpisodeId = "";
+  let watchPath = "";
+
+  if (provider === "nxsha") {
+    watchPath = `/watch/nxsha/${anilistId}/${category}/${epNum}`;
+    targetEpisodeId = watchPath.slice(1);
+  } else {
+    const pData = provider === "animesalt"
+      ? await withTimeout(
+          () => getAnimesaltEpisodes(anilistId, { media, skipAudioProbe: true }),
+          stepTimeoutMs,
+          `${provider} episodes`
+        )
+      : (await withTimeout(
+          () => buildFilteredEpisodesWithCache(anilistId, new Set([provider]), media, null),
+          stepTimeoutMs,
+          `${provider} episodes`
+        ))?.[provider];
+    if (!pData || pData.error) {
+      throw new Error(pData?.error || `${provider} returned no episode data`);
+    }
+
+    const list = pData.episodes?.[category] ?? [];
+    const targetEp = list.find((item) => Number(item.number) === Number(epNum));
+    if (!targetEp?.id) {
+      throw new Error(`${provider} has no ${category} episode ${epNum}`);
+    }
+    targetEpisodeId = targetEp.id;
+    watchPath = targetEp.id.startsWith("/") ? targetEp.id : `/${targetEp.id}`;
   }
 
-  const list = pData.episodes?.[category] ?? [];
-  const targetEp = list.find((item) => Number(item.number) === Number(epNum));
-  if (!targetEp?.id) {
-    throw new Error(`${provider} has no ${category} episode ${epNum}`);
-  }
-
-  const watchPath = targetEp.id.startsWith("/") ? targetEp.id : `/${targetEp.id}`;
   const watchUrl = new URL(watchPath, origin);
-  if (lang && provider === "animesalt") watchUrl.searchParams.set("lang", lang);
+  if (lang && (provider === "animesalt" || provider === "nxsha")) watchUrl.searchParams.set("lang", lang);
+  if (provider === "nxsha") {
+    if (extraOpts.tmdbId) watchUrl.searchParams.set("tmdbId", extraOpts.tmdbId);
+    if (extraOpts.season) watchUrl.searchParams.set("season", extraOpts.season);
+    if (extraOpts.ep) watchUrl.searchParams.set("ep", extraOpts.ep);
+  }
 
   const watchRes = await withTimeout(
     () => handler.fetch(new Request(watchUrl.toString(), { method: "GET" })),
@@ -115,7 +132,7 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
   const active = playable.find((s) => s.isActive) ?? playable[0];
   return {
     provider,
-    episodeId: targetEp.id,
+    episodeId: targetEpisodeId,
     stream: active,
     streams,
     subtitles: watchData.subtitles ?? active.subtitles ?? [],
@@ -124,6 +141,7 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
     defaultLanguageInfo: watchData.defaultLanguageInfo ?? null,
     availableLanguages: watchData.availableLanguages ?? null,
     streamsByLanguage: watchData.streamsByLanguage ?? null,
+    ...(watchData.tmdb ? { tmdb: watchData.tmdb } : {}),
   };
 }
 
@@ -141,7 +159,11 @@ export async function resolveAutoStream(request, params = {}) {
     .trim()
     .toLowerCase();
   const preferred = String(url.searchParams.get("provider") || "").trim().toLowerCase();
+  const s2Preferred = String(url.searchParams.get("s2Provider") || url.searchParams.get("server2") || "").trim().toLowerCase();
   const lang = String(url.searchParams.get("lang") || "").trim();
+  const tmdbId = String(url.searchParams.get("tmdbId") || "").trim();
+  const season = String(url.searchParams.get("season") || "").trim();
+  const qEp = String(url.searchParams.get("ep") || "").trim();
   const serverMode = String(url.searchParams.get("server") || "").trim();
   const excludeSet = new Set(
     String(url.searchParams.get("exclude") || "")
@@ -162,7 +184,7 @@ export async function resolveAutoStream(request, params = {}) {
     throw Object.assign(new Error("category must be 'sub' or 'dub'"), { status: 400 });
   }
 
-  const dedupeKey = `auto:${anilistId}:${category}:${epNum}:${preferred}:${lang}:${serverMode}:${[...excludeSet].sort().join(",")}`;
+  const dedupeKey = `auto:${anilistId}:${category}:${epNum}:${preferred}:${s2Preferred}:${lang}:${tmdbId}:${season}:${qEp}:${serverMode}:${[...excludeSet].sort().join(",")}`;
 
   const media = await getMedia(anilistId).catch(() => null);
 
@@ -202,29 +224,71 @@ export async function resolveAutoStream(request, params = {}) {
     };
 
     const runServer2 = async () => {
-      if (serverMode === "1") return null;
-      try {
-        const s2 = await withTimeout(
-          () => trySingleProvider(SERVER2_PROVIDER, anilistId, epNum, category, origin, media, lang, SERVER2_TIMEOUT_MS),
-          SERVER2_TIMEOUT_MS,
-          "Server 2 (animesalt)"
-        );
-        return {
-          label: "Server 2 (Multi-Language)",
-          ...s2,
-        };
-      } catch (err) {
-        return {
+      if (serverMode === "1") return { server2: null, server2Providers: null };
+
+      const entries = await Promise.all(
+        SERVER2_PROVIDERS.map(async (provName) => {
+          try {
+            const res = await withTimeout(
+              () => trySingleProvider(provName, anilistId, epNum, category, origin, media, lang, SERVER2_TIMEOUT_MS, {
+                tmdbId,
+                season,
+                ep: qEp,
+              }),
+              SERVER2_TIMEOUT_MS,
+              `Server 2 (${provName})`
+            );
+            return [provName, {
+              label: provName === "nxsha" ? "Server 2 (Nxsha Multi-Lang)" : "Server 2 (AnimeSalt Multi-Lang)",
+              ...res,
+            }];
+          } catch (err) {
+            return [provName, {
+              provider: provName,
+              label: provName === "nxsha" ? "Server 2 (Nxsha Multi-Lang)" : "Server 2 (AnimeSalt Multi-Lang)",
+              error: err.message,
+            }];
+          }
+        })
+      );
+
+      const server2Providers = Object.fromEntries(entries);
+      const salt = server2Providers.animesalt;
+      const nxsha = server2Providers.nxsha;
+
+      const hasHindi = (s2) => Boolean(s2?.stream && (s2.defaultLanguage === "hin" || s2.availableLanguages?.some((l) => l.code === "hin")));
+      let primary = null;
+      if (s2Preferred === "nxsha" && nxsha?.stream) {
+        primary = nxsha;
+      } else if (salt?.stream && (!nxsha?.stream || hasHindi(salt) || !hasHindi(nxsha))) {
+        primary = salt;
+      } else if (nxsha?.stream) {
+        primary = nxsha;
+      } else if (salt?.stream) {
+        primary = salt;
+      } else {
+        primary = salt || nxsha || {
           provider: SERVER2_PROVIDER,
           label: "Server 2 (Multi-Language)",
-          error: err.message,
+          error: "All Server 2 providers failed",
         };
       }
+
+      const server2 = primary?.stream
+        ? {
+            ...primary,
+            label: "Server 2 (Multi-Language)",
+            fallbackProviders: SERVER2_PROVIDERS.filter((p) => p !== primary.provider && server2Providers[p]?.stream),
+          }
+        : primary;
+
+      return { server2, server2Providers };
     };
 
-    // Run Server 1 (strictly sequential internally) concurrently with Server 2
-    const [s1Res, server2] = await Promise.all([runServer1(), runServer2()]);
+    // Run Server 1 (strictly sequential internally) concurrently with Server 2 (AnimeSalt + Nxsha)
+    const [s1Res, s2Res] = await Promise.all([runServer1(), runServer2()]);
     let { server1, tried } = s1Res;
+    const { server2, server2Providers } = s2Res;
 
     // Final fallback: if all Server 1 providers failed, promote working Server 2 into server1 slot
     if (!server1 && server2?.stream && serverMode !== "2") {
@@ -251,6 +315,7 @@ export async function resolveAutoStream(request, params = {}) {
       title: media?.title?.english || media?.title?.romaji || null,
       server1,
       server2,
+      ...(server2Providers ? { server2Providers } : {}),
       ...(tried.length ? { failedAttempts: tried } : {}),
     };
   });

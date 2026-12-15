@@ -23,7 +23,7 @@
 
 ## Providers
 
-Five active providers are wired into **7Anime API**. Coverage and stream availability vary by title and upstream site conditions.
+Six active providers are wired into **7Anime API**. Coverage and stream availability vary by title and upstream site conditions.
 
 | Provider | API Route Name | Highlights |
 |---|---|---|
@@ -32,6 +32,7 @@ Five active providers are wired into **7Anime API**. Coverage and stream availab
 | **PaheAnime** | `pahenime` *(alias: `paheanime`)* | AniList-ID-verified catalog; unwrapped `/stream/pahenime` HLS proxy and player embed |
 | **Ani.pm** | `anipm` | Soft-sub and hard-sub Settlar HLS variants |
 | **AnimeSalt** | `animesalt` | Season-aware matching; multi-language Ravok HLS (`hin`, `jpn`, `eng`, `tam`, `tel`) with `hls.js` track switching |
+| **Nxsha** | `nxsha` | Encrypted TMDB-backed Hindi/multi-language HLS & MP4 extractor supporting AniList auto-mapping (`4-day` cache) and direct `?tmdbId=` queries |
 
 ### Embed Extractors
 
@@ -66,13 +67,16 @@ curl "http://localhost:4000/api-info"
 {
   "name": "7Anime API 2.3",
   "cache": false,
-  "providers": ["anihq", "anikoto", "pahenime", "anipm", "animesalt"],
+  "providers": ["anihq", "anikoto", "pahenime", "anipm", "animesalt", "nxsha"],
+  "server1Providers": ["anipm", "pahenime", "anikoto", "anihq"],
+  "server2Providers": ["animesalt", "nxsha"],
   "routes": [
+    "/api-info",
     "/map/:anilistId",
     "/episodes/:anilistId",
-    "/episodes/:provider[/:provider...]/:anilistId?map=true|false",
-    "/watch/auto/:anilistId/sub|dub/:episode",
-    "/api/stream/resolve?anilistId=...&episode=...&category=sub|dub",
+    "/episodes/:provider[/:provider...]/:anilistId?map=true|false&tmdbId=...&season=...",
+    "/watch/auto/:anilistId/sub|dub/:episode?tmdbId=...&season=...&s2Provider=animesalt|nxsha",
+    "/api/stream/resolve?anilistId=...&episode=...&category=sub|dub&tmdbId=...&season=...",
     "/proxy/hls?url=...&ref=...",
     "/api/animesalt/languages/:episodeId",
     "/api/:provider/download?episodeId=...&server=...&category=sub|dub",
@@ -83,7 +87,8 @@ curl "http://localhost:4000/api-info"
     "/stream/pahenime",
     "/watch/anipm/:id/sub|dub/anipm-:ep",
     "/watch/animesalt/:id/sub|dub/animesalt-:ep",
-    "/stream/animesalt/:episodeSlug/sub|dub?lang=hin|jpn|eng|tam|tel"
+    "/stream/animesalt/:episodeSlug/sub|dub?lang=hin|jpn|eng|tam|tel",
+    "/watch/nxsha/:id/sub|dub/:ep?tmdbId=...&season=...&lang=hin|jpn|eng|tam|tel"
   ]
 }
 ```
@@ -191,7 +196,7 @@ GET /api/stream/resolve?anilistId=...&episode=...&category=sub|dub&exclude=...&s
 ```
 
 - **Server 1 (Sequential Waterfall):** Checks `anipm` → `pahenime` → `anikoto` → `anihq` strictly **one-by-one** and stops immediately on the first working playable stream (leaving remaining providers untouched to avoid rate-limits and `20,000ms` stalls). Caches the winning provider per `(anilistId, category)` for `345,600s` (4 days) and returns `fallbackProviders` for automatic `6.5s` stall watchdog failover in `/preview` and `/player`.
-- **Server 2 (`AnimeSalt` Multi-Language):** Always exposed as a dedicated multi-language server with `availableLanguages`, `defaultLanguage`, and `streamsByLanguage` (`hin`, `jpn`, `eng`, `tam`, `tel`) and also serves as the final fallback if all Server 1 providers fail.
+- **Server 2 (`AnimeSalt` + `Nxsha` Multi-Language):** Resolves both `animesalt` and `nxsha` (defaulting to Hindi `hin` whenever available), returning `server2` alongside `server2Providers` (`{ animesalt, nxsha }`), `availableLanguages`, `defaultLanguage`, and `streamsByLanguage` for instant switching, and automatically falls back between them if one times out or lacks Hindi. Supports optional `?tmdbId=...&season=...&ep=...&s2Provider=animesalt|nxsha`.
 
 ```bash
 curl "http://localhost:4000/watch/auto/151807/sub/1"
@@ -321,6 +326,24 @@ Returns a CORS-enabled `application/vnd.apple.mpegurl` master playlist with all 
 
 ```bash
 curl "http://localhost:4000/stream/animesalt/solo-leveling-1x1/sub?lang=hin"
+```
+
+#### Nxsha Hindi & Multi-Language (`anilistId` Auto-Mapping + `?tmdbId=` Direct Mode)
+
+```
+GET /watch/nxsha/:anilistId/:category/:episode
+GET /watch/nxsha/:anilistId/:category/:episode?tmdbId=<id>&season=<season>&ep=<ep>&lang=hin
+GET /episodes/nxsha/:anilistId?tmdbId=<id>&season=<season>
+```
+
+Automatically resolves `anilistId` → `(tmdbId, season, episode)` via a 4-day (`345,600s`) cached ARM + Ani.zip + AniList prequel-chain mapper, or accepts direct `?tmdbId=&season=&ep=` overrides from frontends. Defaults to Hindi (`hin`) when available and rewrites all `.m3u8` / `.ts` / `.m4s` URLs through `/proxy/hls`.
+
+```bash
+# Auto AniList -> TMDB resolution (Solo Leveling Ep 1)
+curl "http://localhost:4000/watch/nxsha/151807/sub/1"
+
+# Direct TMDB override (Naruto TMDB 46260 Season 1 Ep 1)
+curl "http://localhost:4000/watch/nxsha/20/sub/1?tmdbId=46260&season=1&lang=hin"
 ```
 
 #### AnimeSalt Language Discovery Endpoint

@@ -8,6 +8,7 @@ import anikotoHandler from "../providers/anikoto.js";
 import pahenimeHandler from "../providers/pahenime.js";
 import anipmHandler from "../providers/anipm.js";
 import animesaltHandler, { getEpisodes as getAnimesaltEpisodes } from "../providers/animesalt.js";
+import nxshaHandler from "../providers/nxsha.js";
 
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
@@ -18,6 +19,7 @@ export const ACTIVE_PROVIDERS = [
   "anikoto",
   "pahenime",
   "animesalt",
+  "nxsha",
 ];
 
 const PROVIDER_ALIASES = {
@@ -35,6 +37,7 @@ const PROVIDER_HANDLERS = {
   pahenime: pahenimeHandler,
   anipm: anipmHandler,
   animesalt: animesaltHandler,
+  nxsha: nxshaHandler,
 };
 
 const DOWNLOAD_CACHE_TTL = 60_000;
@@ -193,7 +196,7 @@ export function parseDownloadParams(url, routeProvider = null) {
 function buildProviderWatchRequest(origin, provider, anilistId, category, episodeToken, lang = "") {
   const path = `/watch/${provider}/${anilistId}/${category}/${provider}-${episodeToken}`;
   const reqUrl = new URL(path, origin);
-  if (lang && provider === "animesalt") reqUrl.searchParams.set("lang", lang);
+  if (lang && (provider === "animesalt" || provider === "nxsha")) reqUrl.searchParams.set("lang", lang);
   return new Request(reqUrl.toString(), { method: "GET" });
 }
 
@@ -365,10 +368,10 @@ async function resolveProviderDownloads(provider, anilistId, category, episodeTo
   let directStreams = streams.filter(
     (s) => s && s.type !== "embed" && typeof s.url === "string" && /^https?:\/\//i.test(s.url)
   );
-  const resolvedLangCode = provider === "animesalt"
+  const resolvedLangCode = (provider === "animesalt" || provider === "nxsha")
     ? String(lang || watchData.defaultLanguage || "hin").trim().toLowerCase()
     : "";
-  if (provider === "animesalt" && directStreams.length > 1) {
+  if ((provider === "animesalt" || provider === "nxsha") && directStreams.length > 1) {
     const byCode = directStreams.filter(
       (s) => String(s.languageCode || "").toLowerCase() === resolvedLangCode
     );

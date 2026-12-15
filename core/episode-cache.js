@@ -46,6 +46,7 @@ function hasCurrentProviders(data) {
     Object.prototype.hasOwnProperty.call(data, "pahenime") &&
     Object.prototype.hasOwnProperty.call(data, "anipm") &&
     Object.prototype.hasOwnProperty.call(data, "animesalt") &&
+    Object.prototype.hasOwnProperty.call(data, "nxsha") &&
     !Object.prototype.hasOwnProperty.call(data, "reanime") &&
     !Object.prototype.hasOwnProperty.call(data, "animedunya") &&
     !Object.prototype.hasOwnProperty.call(data, "anizone") &&
@@ -74,7 +75,7 @@ async function resolveShared(anilistId, freshMedia = false) {
 }
 
 async function clearProviderCache(anilistId, media) {
-  for (const p of ["pahe", "manga", "anihq", "anikoto", "pahenime", "anipm", "animesalt"]) {
+  for (const p of ["pahe", "manga", "anihq", "anikoto", "pahenime", "anipm", "animesalt", "nxsha"]) {
     await delAsync(`epv:${p}:${anilistId}`);
     if (p === "anikoto") {
       await delAsync(`epv:${p}:v2:${anilistId}`);
@@ -225,13 +226,15 @@ export async function getEpisodesResponse(anilistId, env) {
   });
 }
 
-export async function getFilteredEpisodesResponse(anilistId, providers, includeMap) {
-  const dedupeKey = `episodes:filtered:${anilistId}:${[...providers].sort().join(",")}:${includeMap}`;
+export async function getFilteredEpisodesResponse(anilistId, providers, includeMap, extraCtx = {}) {
+  const dedupeKey = `episodes:filtered:${anilistId}:${[...providers].sort().join(",")}:${includeMap}:${extraCtx.tmdbId || ""}:${extraCtx.season || ""}:${extraCtx.ep || ""}`;
   return dedupeInflight(responseInflight, dedupeKey, async () => {
-    const [media, anizip] = await resolveShared(anilistId);
+    const [media, anizip] = extraCtx?.tmdbId && !/^\d+$/.test(String(anilistId))
+      ? [null, null]
+      : await resolveShared(anilistId);
 
     const [providerRes, mappingRes] = await Promise.allSettled([
-      buildFilteredEpisodesWithCache(anilistId, providers, media, anizip),
+      buildFilteredEpisodesWithCache(anilistId, providers, media, anizip, extraCtx),
       includeMap ? mapAnimeIds(anilistId) : Promise.resolve(null),
     ]);
 

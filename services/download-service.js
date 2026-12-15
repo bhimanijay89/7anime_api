@@ -21,6 +21,7 @@ export const PROVIDER_PRIORITY = [
   "anikoto",
   "pahenime",
   "animesalt",
+  "nxsha",
 ];
 
 /**
@@ -41,7 +42,7 @@ export async function resolveProviderStream(provider, anilistId, episode, audio,
       }
     }
     const watchObj = new URL(watchPath, baseUrl);
-    const effectiveLang = provider === "animesalt" ? (lang || "hin") : "";
+    const effectiveLang = (provider === "animesalt" || provider === "nxsha") ? (lang || "hin") : "";
     if (effectiveLang) {
       watchObj.searchParams.set("lang", effectiveLang);
     }
@@ -120,8 +121,8 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
     const fullPath = path.join(DOWNLOAD_TEMP_DIR, existing);
     const probe = await probeMedia(fullPath);
     if (probe.isValid) {
-      // If user requested sub audio (and not a dub/multi-audio animesalt file without subtitles), check subtitle embedding
-      const hasLangOverride = Boolean(preferredProvider === "animesalt" || normalizedLang);
+      // If user requested sub audio (and not a dub/multi-audio animesalt/nxsha file without subtitles), check subtitle embedding
+      const hasLangOverride = Boolean(preferredProvider === "animesalt" || preferredProvider === "nxsha" || normalizedLang);
       if (audio === "sub" && !hasLangOverride && !probe.hasSubtitles && !options.reuseNoSubCache) {
         console.log(`[DownloadService] Cached MP4 for ${cacheKey} lacks subtitles; re-resolving with subtitle muxing...`);
       } else {

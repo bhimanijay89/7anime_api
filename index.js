@@ -6,6 +6,7 @@ import anikotoHandler              from "./providers/anikoto.js";
 import pahenimeHandler             from "./providers/pahenime.js";
 import anipmHandler                from "./providers/anipm.js";
 import animesaltHandler            from "./providers/animesalt.js";
+import nxshaHandler                from "./providers/nxsha.js";
 import { getEpisodesResponse, getFilteredEpisodesResponse } from "./core/episode-cache.js";
 import { resolveProviders }         from "./core/episode-strategy.js";
 import { resolveEpisodeDownloads }  from "./services/download-resolver.js";
@@ -127,7 +128,11 @@ export default {
       }
 
       try {
-        const data = await getFilteredEpisodesResponse(anilistId, resolved, includeMap);
+        const tmdbId = (url.searchParams.get("tmdbId") || "").trim();
+        const season = (url.searchParams.get("season") || "").trim();
+        const ep = (url.searchParams.get("ep") || "").trim();
+        const type = (url.searchParams.get("type") || "").trim();
+        const data = await getFilteredEpisodesResponse(anilistId, resolved, includeMap, { tmdbId, season, ep, type });
         if (unknown.length) data._unknownProviders = unknown;
         return json(data);
       } catch (e) {
@@ -249,9 +254,23 @@ export default {
       return animesaltHandler.fetch(request);
     }
 
+    m = path.match(/^\/watch\/nxsha\/(\d+)\/(sub|dub)\/([^/]+)\/?$/i);
+    if (m) {
+      const [, id, audio, ep] = m;
+      const lang = (url.searchParams.get("lang") ?? "").trim().toLowerCase() || "default";
+      const tmdbId = (url.searchParams.get("tmdbId") ?? "").trim();
+      const season = (url.searchParams.get("season") ?? "").trim();
+      const qEp = (url.searchParams.get("ep") ?? "").trim();
+      return cachedWatch(
+        `watch:nxsha:${id}:${audio}:${ep}:${lang}:${tmdbId}:${season}:${qEp}`,
+        () => nxshaHandler.fetch(request),
+        SIGNED_STREAM_WATCH_TTL
+      );
+    }
+
     if (path.startsWith("/watch/") || path.startsWith("/stream/")) return json({ error: "Not found" }, 404);
 
-    return json({
+    const apiInfoPayload = {
       name: `7Anime API ${env?.API_VERSION ?? "unknown"}`,
       cache: _CACHE_ENABLED,
       providers: [
@@ -260,13 +279,17 @@ export default {
         "pahenime",
         "anipm",
         "animesalt",
+        "nxsha",
       ],
+      server1Providers: ["anipm", "pahenime", "anikoto", "anihq"],
+      server2Providers: ["animesalt", "nxsha"],
       routes: [
+        "/api-info",
         "/map/:anilistId",
         "/episodes/:anilistId",
-        "/episodes/:provider[/:provider...]/:anilistId?map=true|false",
-        "/watch/auto/:anilistId/sub|dub/:episode",
-        "/api/stream/resolve?anilistId=...&episode=...&category=sub|dub",
+        "/episodes/:provider[/:provider...]/:anilistId?map=true|false&tmdbId=...&season=...",
+        "/watch/auto/:anilistId/sub|dub/:episode?tmdbId=...&season=...&s2Provider=animesalt|nxsha",
+        "/api/stream/resolve?anilistId=...&episode=...&category=sub|dub&tmdbId=...&season=...",
         "/proxy/hls?url=...&ref=...",
         "/api/animesalt/languages/:episodeId",
         "/api/:provider/download?episodeId=...&server=...&category=sub|dub",
@@ -278,7 +301,14 @@ export default {
         "/watch/anipm/:id/sub|dub/anipm-:ep",
         "/watch/animesalt/:id/sub|dub/animesalt-:ep",
         "/stream/animesalt/:episodeSlug/sub|dub?lang=hin|jpn|eng|tam|tel",
+        "/watch/nxsha/:id/sub|dub/:ep?tmdbId=...&season=...&lang=hin|jpn|eng|tam|tel",
       ],
-    });
+    };
+
+    if (path === "/api-info" || path === "/api-info/") {
+      return json(apiInfoPayload);
+    }
+
+    return json(apiInfoPayload);
   },
 };

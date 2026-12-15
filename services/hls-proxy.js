@@ -138,6 +138,30 @@ function isTransportStream(buf) {
   return true;
 }
 
+function isIsoBmffSegment(buf) {
+  if (buf.length < 8) return false;
+  const box = buf.subarray(4, 8).toString("ascii");
+  return /^(?:ftyp|styp|sidx|moof|moov)$/.test(box);
+}
+
+const REFERERLESS_HOSTS = [/\.googleusercontent\.com$/i, /googleapis\.com$/i];
+
+function shouldDropReferer(targetUrl) {
+  return REFERERLESS_HOSTS.some((re) => re.test(targetUrl.hostname));
+}
+
+function stripFakePngPrefix(buf) {
+  if (buf.length < 380) return buf;
+  if (buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) return buf;
+  const limit = Math.min(buf.length - 376, 8192);
+  for (let start = 4; start < limit; start++) {
+    if (buf[start] === 0x47 && buf[start + 188] === 0x47 && buf[start + 376] === 0x47) {
+      return buf.subarray(start);
+    }
+  }
+  return buf;
+}
+
 export async function handleHlsProxy(request) {
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: corsHeaders() });
@@ -170,22 +194,28 @@ export async function handleHlsProxy(request) {
   const customUa = (reqUrl.searchParams.get("ua") || "").trim();
   const userAgent = customUa || DEFAULT_UA;
   const isAsCdn = /^as-cdn\d*\.[a-z0-9-]+$/i.test(target.hostname);
+  const dropRef = shouldDropReferer(target);
   const ravokOrigin = rawRef && /ravok/i.test(rawRef) ? new URL(referer).origin : "https://ravok.buzz";
 
-  const headers = isAsCdn
+  const headers = dropRef
     ? {
         "User-Agent": userAgent,
         Accept: "*/*",
-        Origin: ravokOrigin,
       }
-    : {
-        "User-Agent": userAgent,
-        Accept: "*/*",
-        Referer: referer,
-        Origin: new URL(referer).origin,
-      };
+    : isAsCdn
+      ? {
+          "User-Agent": userAgent,
+          Accept: "*/*",
+          Origin: ravokOrigin,
+        }
+      : {
+          "User-Agent": userAgent,
+          Accept: "*/*",
+          Referer: referer,
+          Origin: new URL(referer).origin,
+        };
   const range = request.headers.get("range");
-  if (range) headers.Range = range;
+  if (range && !dropRef) headers.Range = range;
 
   try {
     const needsWreq = target.hostname.includes("settlar.io") || target.hostname.includes("anipm");
@@ -216,7 +246,8 @@ export async function handleHlsProxy(request) {
       });
     }
 
-    const buf = Buffer.from(await upstream.arrayBuffer());
+    const rawBuf = Buffer.from(await upstream.arrayBuffer());
+    const buf = stripFakePngPrefix(rawBuf);
     const text = buf.toString("utf8").replace(/^\uFEFF/, "").trimStart();
     const upstreamType = upstream.headers.get("content-type") ?? "";
     const looksLikeM3u8 = text.startsWith("#EXTM3U");
@@ -237,7 +268,7 @@ export async function handleHlsProxy(request) {
       || (isObfuscatedSegment && buf.length > 0 && !text.startsWith("<") && !text.startsWith("{"));
     const contentType = looksLikeTs
       ? "video/mp2t"
-      : /\.m4s(?:$|\?)/i.test(target.pathname)
+      : /\.m4s(?:$|\?)/i.test(target.pathname) || isIsoBmffSegment(buf)
         ? "video/iso.segment"
         : /\.mp4(?:$|\?)/i.test(target.pathname)
           ? "video/mp4"

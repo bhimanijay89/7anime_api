@@ -60,6 +60,7 @@
         <a class="nav-item" href="#watch-pahenime"><span class="method">GET</span>PaheAnime</a>
         <a class="nav-item" href="#watch-anipm"><span class="method">GET</span>Ani.pm</a>
         <a class="nav-item" href="#watch-animesalt"><span class="method">GET</span>AnimeSalt</a>
+        <a class="nav-item" href="#watch-nxsha"><span class="method">GET</span>Nxsha</a>
       </div>
     </div>
   </nav>
@@ -71,7 +72,7 @@
     <section class="section section-hero" id="overview">
       <img src="logo.png" alt="7Anime" class="hero-logo"/>
       <h1>7Anime API</h1>
-      <p>A unified anime streaming aggregator API. Resolve episode lists, multi-language HLS streams, and downloads across 5 active providers using a single AniList ID, with title and installment checks for fuzzy-search catalogs.</p>
+      <p>A unified anime streaming aggregator API. Resolve episode lists, multi-language HLS streams, and downloads across 6 active providers using a single AniList ID (or optional <code>?tmdbId=</code> for Nxsha), with title and installment checks for fuzzy-search catalogs.</p>
       <div class="callout">
         <span class="callout-icon">💡</span>
         <span>All endpoints are read-only. No authentication required. All responses are JSON with CORS headers included.</span>
@@ -92,13 +93,14 @@
 
     <section class="section" id="providers-ref">
       <h2>Providers</h2>
-      <p>Five active providers are available. They resolve from AniList IDs; fuzzy-search catalogs validate titles and installment markers before selecting a match.</p>
+      <p>Six active providers are available. They resolve from AniList IDs (plus direct <code>?tmdbId=</code> override on Nxsha); fuzzy-search catalogs validate titles and installment markers before selecting a match.</p>
       <div class="provider-grid">
         <div class="provider-card" style="--i:0"><div class="provider-name">anihq</div><div class="provider-meta">AniHQ</div></div>
         <div class="provider-card" style="--i:1"><div class="provider-name">anikoto</div><div class="provider-meta">Anikoto</div></div>
         <div class="provider-card" style="--i:2"><div class="provider-name">pahenime</div><div class="provider-meta">PaheAnime</div></div>
         <div class="provider-card" style="--i:3"><div class="provider-name">anipm</div><div class="provider-meta">Ani.pm</div></div>
         <div class="provider-card" style="--i:4"><div class="provider-name">animesalt</div><div class="provider-meta">AnimeSalt</div></div>
+        <div class="provider-card" style="--i:5"><div class="provider-name">nxsha</div><div class="provider-meta">Nxsha (Multi-Lang)</div></div>
       </div>
     </section>
 
@@ -352,7 +354,21 @@
           <a class="try-btn" href="/watch/auto/151807/sub/1" target="_blank">Try it ↗</a>
         </div>
         <div class="endpoint-body">
-          <p class="endpoint-desc">Resolves Server 1 sequentially (<code>anipm</code> → <code>pahenime</code> → <code>anikoto</code> → <code>anihq</code>) and returns Server 2 (<code>animesalt</code> multi-language, defaulting to <code>hin</code>) plus <code>fallbackProviders</code> and <code>/proxy/hls</code> URLs.</p>
+          <p class="endpoint-desc">Resolves Server 1 sequentially (<code>anipm</code> → <code>pahenime</code> → <code>anikoto</code> → <code>anihq</code>) and returns Server 2 (<code>animesalt</code> &amp; <code>nxsha</code> multi-language, defaulting to <code>hin</code>) plus <code>server2Providers</code>, <code>fallbackProviders</code>, and <code>/proxy/hls</code> URLs.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="watch-nxsha">
+      <h2>Nxsha (Hindi &amp; Multi-Language)</h2>
+      <div class="endpoint">
+        <div class="endpoint-head">
+          <span class="method-pill get">GET</span>
+          <span class="endpoint-path">/watch/nxsha/<span class="param">:anilistId</span>/<span class="param">sub|dub</span>/<span class="param">:episode</span>?tmdbId=<span class="param">:id</span>&amp;season=<span class="param">:s</span>&amp;lang=<span class="param">hin|jpn|eng</span></span>
+          <a class="try-btn" href="/watch/nxsha/151807/sub/1" target="_blank">Try it ↗</a>
+        </div>
+        <div class="endpoint-body">
+          <p class="endpoint-desc">Resolves Hindi-default multi-language HLS/MP4 streams via automatic 4-day cached AniList → TMDB mapping, or direct <code>?tmdbId=&amp;season=&amp;ep=</code> overrides. All upstream manifests &amp; segments requiring custom headers are rewritten through <code>/proxy/hls</code>.</p>
         </div>
       </div>
     </section>
