@@ -30,10 +30,10 @@ export function formatDownloadFilename(result, fallbackId, episode, requestedLan
   return `${cleanBase}.mp4`;
 }
 
-function buildJobKey(anilistId, episode, audio, preferredProvider, lang, quality) {
-  const normalizedLang = String(lang || (preferredProvider === "animesalt" ? "hin" : "")).trim().toLowerCase();
+function buildJobKey(anilistId, episode, audio, preferredProvider, lang, quality, poolMode = "") {
+  const normalizedLang = String(lang || (preferredProvider === "animesalt" || poolMode === "server2" ? "hin" : "")).trim().toLowerCase();
   const normalizedQuality = normalizeQuality(quality);
-  return `ep_${anilistId}_${episode}_${audio}${preferredProvider ? `_${preferredProvider}` : ""}${normalizedLang ? `_${normalizedLang}` : ""}_${normalizedQuality}`;
+  return `ep_${anilistId}_${episode}_${audio}${poolMode ? `_${poolMode}` : ""}${preferredProvider ? `_${preferredProvider}` : ""}${normalizedLang ? `_${normalizedLang}` : ""}_${normalizedQuality}`;
 }
 
 function findValidatedCachedMp4(cacheKey) {
@@ -94,15 +94,53 @@ if (!fs.existsSync(DOWNLOAD_TEMP_DIR)) {
   fs.mkdirSync(DOWNLOAD_TEMP_DIR, { recursive: true });
 }
 
-// Strict provider fallback priority as specified in Phase 5
-export const PROVIDER_PRIORITY = [
-  "anipm",
-  "anihq",
-  "anikoto",
-  "pahenime",
-  "animesalt",
-  "nxsha",
-];
+export const SERVER1_DOWNLOAD_POOL = ["anipm", "pahenime", "anikoto", "anihq"];
+export const SERVER2_DOWNLOAD_POOL = ["animesalt", "nxsha"];
+export const PROVIDER_PRIORITY = [...SERVER1_DOWNLOAD_POOL, ...SERVER2_DOWNLOAD_POOL];
+
+const MULTI_LANG_CODES = new Set([
+  "hin", "tam", "tel", "mal", "ben", "mar", "eng", "kan", "kor", "fra", "spa", "multi"
+]);
+
+/**
+ * Strictly isolates Server 2 (Hindi / multi-language: animesalt -> nxsha) from
+ * Server 1 (standard sub/dub: anipm -> pahenime -> anikoto -> anihq) so fallback
+ * never crosses between Server 1 and Server 2 pools.
+ */
+export function resolveDownloadPool({ server = "", provider = "", lang = "", multiLang = false } = {}) {
+  let normProv = String(provider || "").trim().toLowerCase();
+  if (normProv === "paheanime") normProv = "pahenime";
+
+  const normLang = String(lang || "").trim().toLowerCase();
+  const normServer = String(server || "").trim();
+  const isMultiFlag = multiLang === true || multiLang === "1" || String(multiLang).toLowerCase() === "true";
+  const isMultiLangCode = Boolean(normLang && MULTI_LANG_CODES.has(normLang));
+  const isServer2Prov = SERVER2_DOWNLOAD_POOL.includes(normProv);
+  const isServer1Prov = SERVER1_DOWNLOAD_POOL.includes(normProv);
+
+  const isServer2 = normServer === "2" || isServer2Prov || isMultiFlag || isMultiLangCode;
+  if (isServer2 && normServer !== "1") {
+    const ordered = isServer2Prov
+      ? [normProv, ...SERVER2_DOWNLOAD_POOL.filter((p) => p !== normProv)]
+      : [...SERVER2_DOWNLOAD_POOL];
+    return {
+      poolMode: "server2",
+      preferredProvider: isServer2Prov ? normProv : null,
+      normalizedLang: normLang || "hin",
+      providersToTry: ordered,
+    };
+  }
+
+  const ordered = isServer1Prov
+    ? [normProv, ...SERVER1_DOWNLOAD_POOL.filter((p) => p !== normProv)]
+    : [...SERVER1_DOWNLOAD_POOL];
+  return {
+    poolMode: "server1",
+    preferredProvider: isServer1Prov ? normProv : null,
+    normalizedLang: "",
+    providersToTry: ordered,
+  };
+}
 
 /**
  * Resolves a stream from the local 7Anime watch endpoint for a given provider.
@@ -181,28 +219,23 @@ export async function resolveProviderStream(provider, anilistId, episode, audio,
  */
 export async function generateEpisodeMp4(anilistId, episode, audio = "sub", options = {}) {
   const {
+    server = "",
     preferredProvider = null,
     lang = "",
+    multiLang = false,
     quality = "720p",
     signal = null,
     baseUrl = "http://localhost:4000",
     onProgress = null
   } = options;
 
-  const normalizedLang = String(lang || (preferredProvider === "animesalt" ? "hin" : "")).trim().toLowerCase();
+  const pool = resolveDownloadPool({ server, provider: preferredProvider, lang, multiLang });
+  const { poolMode, preferredProvider: effectivePref, normalizedLang, providersToTry } = pool;
   const normalizedQuality = normalizeQuality(quality);
-  const multiLangProviders = ["animesalt", "nxsha"];
-  // When a specific dubbed/regional language (e.g. hin, tam, tel) is requested, avoid falling back to jpn-only providers
-  const providersToTry = (normalizedLang && normalizedLang !== "jpn" && normalizedLang !== "eng")
-    ? (preferredProvider && multiLangProviders.includes(preferredProvider)
-        ? [preferredProvider, ...multiLangProviders.filter((p) => p !== preferredProvider)]
-        : multiLangProviders)
-    : preferredProvider
-      ? [preferredProvider, ...PROVIDER_PRIORITY.filter((p) => p !== preferredProvider)]
-      : [...PROVIDER_PRIORITY];
 
   const errors = [];
-  const cacheKey = buildJobKey(anilistId, episode, audio, preferredProvider, normalizedLang, normalizedQuality);
+  const cacheKey = buildJobKey(anilistId, episode, audio, effectivePref, normalizedLang, normalizedQuality, poolMode);
+  console.log(`[DownloadService] Pool=${poolMode} candidates=[${providersToTry.join(" -> ")}] (lang=${normalizedLang || "default"}, quality=${normalizedQuality})`);
 
   pruneOldTempDownloads();
 
@@ -358,10 +391,11 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
  * never time out while segments download & mux.
  */
 export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", options = {}) {
-  const { preferredProvider = null, lang = "", quality = "720p", fresh = false } = options;
-  const normalizedLang = String(lang || (preferredProvider === "animesalt" ? "hin" : "")).trim().toLowerCase();
+  const { server = "", preferredProvider = null, lang = "", multiLang = false, quality = "720p", fresh = false } = options;
+  const pool = resolveDownloadPool({ server, provider: preferredProvider, lang, multiLang });
+  const { poolMode, preferredProvider: effectivePref, normalizedLang, providersToTry } = pool;
   const normalizedQuality = normalizeQuality(quality);
-  const jobKey = buildJobKey(anilistId, episode, audio, preferredProvider, normalizedLang, normalizedQuality);
+  const jobKey = buildJobKey(anilistId, episode, audio, effectivePref, normalizedLang, normalizedQuality, poolMode);
 
   const existing = downloadJobs.get(jobKey);
   if (!fresh && existing) {
@@ -369,6 +403,8 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
       return {
         status: "ready",
         jobId: jobKey,
+        poolMode,
+        providersToTry,
         quality: normalizedQuality,
         progress: { current: 100, total: 100, percent: 100 },
         result: existing.result,
@@ -378,6 +414,8 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
       return {
         status: "pending",
         jobId: jobKey,
+        poolMode,
+        providersToTry,
         quality: normalizedQuality,
         progress: existing.progress,
         elapsedMs: Date.now() - existing.startedAt,
@@ -387,6 +425,8 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
       return {
         status: "error",
         jobId: jobKey,
+        poolMode,
+        providersToTry,
         quality: normalizedQuality,
         error: existing.error,
       };
@@ -403,7 +443,7 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
         const animeTitle = media?.title?.english || media?.title?.romaji || "";
         const readyResult = {
           filePath: fullPath,
-          provider: preferredProvider || fname.split("_")[4] || "cached",
+          provider: effectivePref || fname.split("_")[5] || "cached",
           lang: normalizedLang,
           quality: normalizedQuality,
           animeTitle,
@@ -422,6 +462,8 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
         return {
           status: "ready",
           jobId: jobKey,
+          poolMode,
+          providersToTry,
           quality: normalizedQuality,
           progress: { current: 100, total: 100, percent: 100 },
           result: readyResult,
@@ -445,8 +487,10 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
 
   job.promise = generateEpisodeMp4(anilistId, episode, audio, {
     ...options,
-    preferredProvider,
+    server,
+    preferredProvider: effectivePref,
     lang: normalizedLang,
+    multiLang,
     quality: normalizedQuality,
     fresh,
     signal: null, // Background job must survive short poll requests
@@ -475,6 +519,8 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
   return {
     status: "pending",
     jobId: jobKey,
+    poolMode,
+    providersToTry,
     quality: normalizedQuality,
     progress: job.progress,
     elapsedMs: 0,
@@ -482,10 +528,11 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
 }
 
 export async function resolveOrAwaitEpisodeMp4(anilistId, episode, audio = "sub", options = {}) {
-  const { preferredProvider = null, lang = "", quality = "720p", fresh = false } = options;
-  const normalizedLang = String(lang || (preferredProvider === "animesalt" ? "hin" : "")).trim().toLowerCase();
+  const { server = "", preferredProvider = null, lang = "", multiLang = false, quality = "720p", fresh = false } = options;
+  const pool = resolveDownloadPool({ server, provider: preferredProvider, lang, multiLang });
+  const { poolMode, preferredProvider: effectivePref, normalizedLang } = pool;
   const normalizedQuality = normalizeQuality(quality);
-  const jobKey = buildJobKey(anilistId, episode, audio, preferredProvider, normalizedLang, normalizedQuality);
+  const jobKey = buildJobKey(anilistId, episode, audio, effectivePref, normalizedLang, normalizedQuality, poolMode);
   const existing = downloadJobs.get(jobKey);
 
   if (!fresh && existing) {
@@ -498,8 +545,10 @@ export async function resolveOrAwaitEpisodeMp4(anilistId, episode, audio = "sub"
   }
   return generateEpisodeMp4(anilistId, episode, audio, {
     ...options,
-    preferredProvider,
+    server,
+    preferredProvider: effectivePref,
     lang: normalizedLang,
+    multiLang,
     quality: normalizedQuality,
   });
 }

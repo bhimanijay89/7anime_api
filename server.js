@@ -103,7 +103,9 @@ async function handleDownload(req, res) {
         if (epNumMatch) episode = epNumMatch[1];
       }
     }
-    const lang = parsedUrl.searchParams.get("lang") || (provider === "animesalt" ? "hin" : "");
+    const serverNum = (parsedUrl.searchParams.get("server") || "").trim();
+    const multiLang = (parsedUrl.searchParams.get("multiLang") || "").trim();
+    const lang = parsedUrl.searchParams.get("lang") || ((serverNum === "2" || provider === "animesalt" || provider === "nxsha") ? "hin" : "");
     const quality = (parsedUrl.searchParams.get("quality") || "720p").trim().toLowerCase();
     const mode = (parsedUrl.searchParams.get("mode") || "").trim().toLowerCase();
     const streamUrl = parsedUrl.searchParams.get("url");
@@ -121,8 +123,10 @@ async function handleDownload(req, res) {
     // Async JSON job polling mode (?mode=json) prevents Railway 60s edge timeouts during segment fetch
     if (anilistId && mode === "json") {
       const job = await startOrPollDownloadJob(anilistId, episode, audio, {
+        server: serverNum,
         preferredProvider: provider,
         lang,
+        multiLang,
         quality,
         fresh: parsedUrl.searchParams.get("fresh") === "1",
         baseUrl: `http://127.0.0.1:${PORT}`,
@@ -134,8 +138,10 @@ async function handleDownload(req, res) {
       dlObj.searchParams.set("anilistId", String(anilistId));
       dlObj.searchParams.set("episode", String(episode));
       dlObj.searchParams.set("audio", audio);
+      if (serverNum) dlObj.searchParams.set("server", serverNum);
       if (provider) dlObj.searchParams.set("provider", provider);
       if (lang) dlObj.searchParams.set("lang", lang);
+      if (multiLang) dlObj.searchParams.set("multiLang", multiLang);
       dlObj.searchParams.set("quality", job.quality || quality);
       dlObj.searchParams.set("filename", outputFilename);
 
@@ -149,6 +155,8 @@ async function handleDownload(req, res) {
         success: job.status !== "error",
         status: job.status,
         jobId: job.jobId,
+        poolMode: job.poolMode,
+        providersToTry: job.providersToTry,
         quality: job.quality || quality,
         progress: job.progress || { current: 0, total: 0, percent: 0 },
         ...(job.elapsedMs !== undefined ? { elapsedMs: job.elapsedMs } : {}),
@@ -169,11 +177,13 @@ async function handleDownload(req, res) {
       const abortController = new AbortController();
       req.on("close", () => abortController.abort());
 
-      console.log(`[Server] Initiating smart MP4 download for AniList: ${anilistId}, Ep: ${episode}, Audio: ${audio}, Lang: ${lang || "default"}, Quality: ${quality}, Preferred: ${provider || "default priority"}`);
+      console.log(`[Server] Initiating smart MP4 download for AniList: ${anilistId}, Ep: ${episode}, Audio: ${audio}, Server: ${serverNum || "auto"}, Lang: ${lang || "default"}, Quality: ${quality}, Preferred: ${provider || "pool default"}`);
 
       const result = await resolveOrAwaitEpisodeMp4(anilistId, episode, audio, {
+        server: serverNum,
         preferredProvider: provider,
         lang,
+        multiLang,
         quality,
         fresh: parsedUrl.searchParams.get("fresh") === "1",
         signal: abortController.signal,

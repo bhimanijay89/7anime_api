@@ -1369,7 +1369,8 @@
     const activeProv = isServer2
       ? (autoPlayState?.server2?.provider || "animesalt")
       : (autoPlayState?.currentProvider || autoPlayState?.server1?.provider || "");
-    const lang = (isServer2 || activeProv === "animesalt" || activeProv === "nxsha")
+    const serverParam = (isServer2 || activeProv === "animesalt" || activeProv === "nxsha") ? "2" : "1";
+    const lang = serverParam === "2"
       ? (autoPlayState?.activeLangCode || window.activeAnimeSaltLang || "hin")
       : "";
 
@@ -1377,12 +1378,13 @@
     dlUrl.searchParams.set("anilistId", id);
     dlUrl.searchParams.set("episode", ep);
     dlUrl.searchParams.set("audio", audio);
+    dlUrl.searchParams.set("server", serverParam);
     dlUrl.searchParams.set("quality", quality);
     if (activeProv) dlUrl.searchParams.set("provider", activeProv);
     if (lang) dlUrl.searchParams.set("lang", lang);
 
     const langTag = lang ? `${lang.toUpperCase()} ` : "";
-    const labelText = `${langTag}${quality} MP4`;
+    const labelText = `S${serverParam} ${langTag}${quality} MP4`;
     return pollAndSaveMp4(dlUrl.href, btn, idleHtml, labelText);
   }
 
@@ -1399,7 +1401,9 @@
     const audio = document.getElementById("audioSelect").value || "sub";
     const quality = document.getElementById("dlQualitySelect")?.value || "720p";
     const isCustom = providerKey === "custom";
-    const saltCode = (providerKey === "animesalt" || providerKey === "nxsha")
+    const isServer2Prov = providerKey === "animesalt" || providerKey === "nxsha";
+    const modalServer = isServer2Prov ? "2" : "1";
+    const saltCode = isServer2Prov
       ? (window.activeAnimeSaltLang || getDefaultLangCode(data) || "hin")
       : "";
     const filenameBase = saltCode
@@ -1408,8 +1412,8 @@
     const saltLang = saltCode ? `&lang=${encodeURIComponent(saltCode)}` : "";
     const downloadUrl = isCustom
       ? `${window.location.origin}/download?url=${encodeURIComponent(data.streamUrl)}&filename=${encodeURIComponent(filenameBase)}.mp4&quality=${encodeURIComponent(quality)}`
-      : `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&provider=${encodeURIComponent(providerKey)}${saltLang}&quality=${encodeURIComponent(quality)}&filename=${encodeURIComponent(filenameBase)}.mp4`;
-    const autoFallbackUrl = `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&quality=${encodeURIComponent(quality)}&filename=${encodeURIComponent(filenameBase)}_auto.mp4`;
+      : `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&server=${modalServer}&provider=${encodeURIComponent(providerKey)}${saltLang}&quality=${encodeURIComponent(quality)}&filename=${encodeURIComponent(filenameBase)}.mp4`;
+    const autoFallbackUrl = `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&server=${modalServer}${saltLang}&quality=${encodeURIComponent(quality)}&filename=${encodeURIComponent(filenameBase)}_auto.mp4`;
 
     modalTitle.innerText = `⬇️ Download Video Options (${providerKey.toUpperCase()})`;
     let html = `

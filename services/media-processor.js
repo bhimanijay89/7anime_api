@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -10,22 +10,83 @@ import { wreqFetch } from "../core/wreq.js";
 
 const execFileAsync = promisify(execFile);
 
-// Resolve binary paths (Railway system ffmpeg via nixpacks / FFMPEG_PATH env / ffmpeg-static / @ffmpeg-installer)
-export const FFMPEG_PATH = process.env.FFMPEG_PATH || ffmpegStatic || ffmpegInstaller?.path || "ffmpeg";
-export const FFPROBE_PATH = process.env.FFPROBE_PATH || ffprobeInstaller?.path || "ffprobe";
+function resolveHealthyBinaries(rawCandidates, toolName) {
+  const seen = new Set();
+  const working = [];
+  for (const cand of rawCandidates) {
+    if (!cand || seen.has(cand)) continue;
+    seen.add(cand);
+    // If explicit filesystem path, skip quickly if missing
+    if ((cand.includes("/") || cand.includes("\\")) && !fs.existsSync(cand)) continue;
+    try {
+      const probe = spawnSync(cand, ["-version"], { timeout: 3000, stdio: "ignore" });
+      if (!probe.error && !probe.signal && probe.status === 0) {
+        working.push(cand);
+      }
+    } catch {
+      // Skip unhealthy or crashing binary candidate
+    }
+  }
+  if (!working.length) {
+    console.warn(`[MediaProcessor] Warning: No ${toolName} binary passed -version probe; falling back to '${toolName}'`);
+    return [toolName];
+  }
+  return working;
+}
+
+const FFMPEG_CANDIDATE_LIST = resolveHealthyBinaries([
+  process.env.FFMPEG_PATH,
+  "ffmpeg",
+  "/nix/var/nix/profiles/default/bin/ffmpeg",
+  "/root/.nix-profile/bin/ffmpeg",
+  "/usr/bin/ffmpeg",
+  "/usr/local/bin/ffmpeg",
+  ffmpegInstaller?.path,
+  ffmpegStatic,
+], "ffmpeg");
+
+const FFPROBE_CANDIDATE_LIST = resolveHealthyBinaries([
+  process.env.FFPROBE_PATH,
+  "ffprobe",
+  "/nix/var/nix/profiles/default/bin/ffprobe",
+  "/root/.nix-profile/bin/ffprobe",
+  "/usr/bin/ffprobe",
+  "/usr/local/bin/ffprobe",
+  ffprobeInstaller?.path,
+], "ffprobe");
+
+export const FFMPEG_PATH = FFMPEG_CANDIDATE_LIST[0];
+export const FFPROBE_PATH = FFPROBE_CANDIDATE_LIST[0];
+console.log(`[MediaProcessor] FFmpeg ready: primary='${FFMPEG_PATH}' (-version exit 0), fallbacks=${FFMPEG_CANDIDATE_LIST.slice(1).join(", ") || "none"}`);
 
 async function runFfmpeg(args, opts = {}) {
-  try {
-    return await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 4 * 1024 * 1024, ...opts });
-  } catch (err) {
-    const stderrTail = String(err.stderr || "").slice(-1000).trim();
-    const stdoutTail = String(err.stdout || "").slice(-500).trim();
-    const metaParts = [];
-    if (err.code !== undefined && err.code !== null) metaParts.push(`code=${err.code}`);
-    if (err.signal) metaParts.push(`signal=${err.signal}`);
-    const meta = metaParts.join(", ") || "unknown exit";
-    throw new Error(`FFmpeg failed (${meta}): ${stderrTail || stdoutTail || err.message}`);
+  let lastError = null;
+  for (let i = 0; i < FFMPEG_CANDIDATE_LIST.length; i++) {
+    const bin = FFMPEG_CANDIDATE_LIST[i];
+    try {
+      return await execFileAsync(bin, args, { maxBuffer: 4 * 1024 * 1024, ...opts });
+    } catch (err) {
+      lastError = err;
+      const isCrashOrMissing = err.signal === "SIGSEGV"
+        || err.signal === "SIGILL"
+        || err.signal === "SIGABRT"
+        || err.code === "ENOENT"
+        || err.code === 139;
+      if (isCrashOrMissing && i + 1 < FFMPEG_CANDIDATE_LIST.length) {
+        console.warn(`[MediaProcessor] FFmpeg candidate '${bin}' failed (${err.signal || err.code}); retrying with '${FFMPEG_CANDIDATE_LIST[i + 1]}'...`);
+        continue;
+      }
+      break;
+    }
   }
+  const err = lastError || new Error("Unknown FFmpeg execution error");
+  const stderrTail = String(err.stderr || "").slice(-1000).trim();
+  const stdoutTail = String(err.stdout || "").slice(-500).trim();
+  const metaParts = [];
+  if (err.code !== undefined && err.code !== null) metaParts.push(`code=${err.code}`);
+  if (err.signal) metaParts.push(`signal=${err.signal}`);
+  const meta = metaParts.join(", ") || "unknown exit";
+  throw new Error(`FFmpeg failed (${meta}): ${stderrTail || stdoutTail || err.message}`);
 }
 
 const DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
