@@ -1,2 +1,5 @@
 [phases.setup]
-nixPkgs = ["nodejs_20", "ffmpeg"]
+nixPkgs = ["nodejs_20", "cargo", "rustc", "ffmpeg"]
+
+[phases.build]
+cmds = ["npm ci --omit=dev", "cargo build --release --manifest-path rust/7anime-dl/Cargo.toml"]

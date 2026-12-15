@@ -18,16 +18,93 @@ function normalizeQuality(raw) {
   return q;
 }
 
+const LANG_DISPLAY_NAMES = {
+  hin: "Hindi",
+  hindi: "Hindi",
+  tam: "Tamil",
+  tamil: "Tamil",
+  tel: "Telugu",
+  telugu: "Telugu",
+  mal: "Malayalam",
+  malayalam: "Malayalam",
+  ben: "Bengali",
+  bengali: "Bengali",
+  mar: "Marathi",
+  marathi: "Marathi",
+  kan: "Kannada",
+  kannada: "Kannada",
+  eng: "English",
+  english: "English",
+  kor: "Korean",
+  korean: "Korean",
+  fra: "French",
+  french: "French",
+  spa: "Spanish",
+  spanish: "Spanish",
+  multi: "Multi-Audio",
+};
+
+export function sanitizeCleanTitle(rawTitle, fallback = "Anime") {
+  let cleaned = String(rawTitle ?? "")
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[.\s-]+|[.\s-]+$/g, "")
+    .trim();
+  if (!cleaned) return fallback;
+  // Convert pure ALL-CAPS titles like "ONE PIECE" -> "One Piece"
+  if (cleaned === cleaned.toUpperCase() && /[A-Z]/.test(cleaned)) {
+    cleaned = cleaned.toLowerCase().replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
+  }
+  return cleaned;
+}
+
+export function resolveLangDisplayLabel(langCode = "") {
+  const code = String(langCode ?? "").trim().toLowerCase();
+  if (!code || code === "jpn" || code === "ja" || code === "jp" || code === "japanese" || code === "sub" || code === "dub" || code === "default") {
+    return "";
+  }
+  return LANG_DISPLAY_NAMES[code] || (code.charAt(0).toUpperCase() + code.slice(1));
+}
+
+export async function resolveAnimeDisplayTitle(anilistId, explicitTitle = "") {
+  const manual = String(explicitTitle || "").trim();
+  if (manual && !/^(?:[a-z]+_)?anilist_\d+/i.test(manual) && !/^anime_\d+$/i.test(manual)) {
+    return sanitizeCleanTitle(manual);
+  }
+  if (anilistId) {
+    const media = await getMedia(anilistId).catch(() => null);
+    const metaTitle = media?.title?.english || media?.title?.romaji || "";
+    if (metaTitle) return sanitizeCleanTitle(metaTitle);
+  }
+  return "Anime";
+}
+
+function isLegacyInternalFilename(name) {
+  const s = String(name || "").trim();
+  if (!s) return true;
+  return /^(?:[a-z0-9-]+_)?anilist_\d+/i.test(s) || /^anime_\d+/i.test(s);
+}
+
 export function formatDownloadFilename(result, fallbackId, episode, requestedLang = "", customFilename = "") {
-  const resolvedLang = (result?.lang || requestedLang || "").toUpperCase();
-  const resHeight = result?.probe?.video?.height ? `${result.probe.video.height}p` : normalizeQuality(result?.quality);
-  const defaultName = result?.animeTitle
-    ? `${result.animeTitle}-EP${episode}${resolvedLang ? `-${resolvedLang}` : ""}-${resHeight}`
-    : `anime_${fallbackId}-EP${episode}${resolvedLang ? `-${resolvedLang}` : ""}-${resHeight}`;
-  const cleanBase = (customFilename || defaultName)
-    .replace(/[^a-zA-Z0-9_\-.]/g, "_")
-    .replace(/\.mp4$/i, "");
-  return `${cleanBase}.mp4`;
+  const custom = String(customFilename || "").trim();
+  if (custom && !isLegacyInternalFilename(custom)) {
+    const cleanCustom = custom
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/\.mp4$/i, "");
+    if (cleanCustom) return `${cleanCustom}.mp4`;
+  }
+
+  void fallbackId;
+  const titlePart = sanitizeCleanTitle(result?.animeTitle || "", "Anime");
+  const epNum = episode !== null && episode !== undefined && String(episode).trim() ? String(episode).trim() : "1";
+  const effectiveLang = result?.lang || requestedLang || "";
+  const langLabel = resolveLangDisplayLabel(effectiveLang);
+
+  return langLabel
+    ? `${titlePart} - Episode ${epNum} (${langLabel}).mp4`
+    : `${titlePart} - Episode ${epNum}.mp4`;
 }
 
 function buildJobKey(anilistId, episode, audio, preferredProvider, lang, quality, poolMode = "") {
@@ -223,6 +300,7 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
     preferredProvider = null,
     lang = "",
     multiLang = false,
+    title = "",
     quality = "720p",
     signal = null,
     baseUrl = "http://localhost:4000",
@@ -249,12 +327,11 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
         if (audio === "sub" && !hasLangOverride && !probe.hasSubtitles && !options.reuseNoSubCache) {
           console.log(`[DownloadService] Cached MP4 for ${cacheKey} lacks subtitles; re-resolving with subtitle muxing...`);
         } else {
-          const media = await getMedia(anilistId).catch(() => null);
-          const animeTitle = media?.title?.english || media?.title?.romaji || "";
+          const animeTitle = await resolveAnimeDisplayTitle(anilistId, title);
           console.log(`[DownloadService] Reusing existing validated MP4 for ${cacheKey}: ${existing}`);
           return {
             filePath: fullPath,
-            provider: preferredProvider || existing.split("_")[4] || "cached",
+            provider: effectivePref || existing.split("_")[5] || "cached",
             lang: normalizedLang,
             quality: normalizedQuality,
             animeTitle,
@@ -357,10 +434,9 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
           }
         }
 
-        const media = stream.animeTitle ? null : await getMedia(anilistId).catch(() => null);
-        const animeTitle = stream.animeTitle || media?.title?.english || media?.title?.romaji || "";
+        const animeTitle = await resolveAnimeDisplayTitle(anilistId, title || stream.animeTitle);
         pruneOldTempDownloads(0, targetFile);
-        console.log(`[DownloadService] Successfully produced valid MP4 using provider: ${provider}! (Duration: ${result.probe.duration}s, Codecs: ${result.probe.video?.codec}/${result.probe.audio?.codec}, Subtitles: ${result.probe.subtitles?.length || 0})`);
+        console.log(`[DownloadService] Successfully produced valid MP4 using provider: ${provider}! (Title: "${animeTitle}", Duration: ${result.probe.duration}s, Codecs: ${result.probe.video?.codec}/${result.probe.audio?.codec}, Subtitles: ${result.probe.subtitles?.length || 0})`);
         return {
           filePath: targetFile,
           provider,
@@ -391,11 +467,12 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
  * never time out while segments download & mux.
  */
 export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", options = {}) {
-  const { server = "", preferredProvider = null, lang = "", multiLang = false, quality = "720p", fresh = false } = options;
+  const { server = "", preferredProvider = null, lang = "", multiLang = false, title = "", quality = "720p", fresh = false } = options;
   const pool = resolveDownloadPool({ server, provider: preferredProvider, lang, multiLang });
   const { poolMode, preferredProvider: effectivePref, normalizedLang, providersToTry } = pool;
   const normalizedQuality = normalizeQuality(quality);
   const jobKey = buildJobKey(anilistId, episode, audio, effectivePref, normalizedLang, normalizedQuality, poolMode);
+  const animeTitle = await resolveAnimeDisplayTitle(anilistId, title);
 
   const existing = downloadJobs.get(jobKey);
   if (!fresh && existing) {
@@ -405,6 +482,7 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
         jobId: jobKey,
         poolMode,
         providersToTry,
+        animeTitle,
         quality: normalizedQuality,
         progress: { current: 100, total: 100, percent: 100 },
         result: existing.result,
@@ -416,6 +494,7 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
         jobId: jobKey,
         poolMode,
         providersToTry,
+        animeTitle,
         quality: normalizedQuality,
         progress: existing.progress,
         elapsedMs: Date.now() - existing.startedAt,
@@ -427,6 +506,7 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
         jobId: jobKey,
         poolMode,
         providersToTry,
+        animeTitle,
         quality: normalizedQuality,
         error: existing.error,
       };
@@ -439,8 +519,6 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
       const fullPath = path.join(DOWNLOAD_TEMP_DIR, fname);
       const probe = await probeMedia(fullPath);
       if (probe.isValid) {
-        const media = await getMedia(anilistId).catch(() => null);
-        const animeTitle = media?.title?.english || media?.title?.romaji || "";
         const readyResult = {
           filePath: fullPath,
           provider: effectivePref || fname.split("_")[5] || "cached",
@@ -464,6 +542,7 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
           jobId: jobKey,
           poolMode,
           providersToTry,
+          animeTitle,
           quality: normalizedQuality,
           progress: { current: 100, total: 100, percent: 100 },
           result: readyResult,
@@ -491,6 +570,7 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
     preferredProvider: effectivePref,
     lang: normalizedLang,
     multiLang,
+    title: animeTitle,
     quality: normalizedQuality,
     fresh,
     signal: null, // Background job must survive short poll requests
@@ -521,6 +601,7 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
     jobId: jobKey,
     poolMode,
     providersToTry,
+    animeTitle,
     quality: normalizedQuality,
     progress: job.progress,
     elapsedMs: 0,
@@ -528,7 +609,7 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
 }
 
 export async function resolveOrAwaitEpisodeMp4(anilistId, episode, audio = "sub", options = {}) {
-  const { server = "", preferredProvider = null, lang = "", multiLang = false, quality = "720p", fresh = false } = options;
+  const { server = "", preferredProvider = null, lang = "", multiLang = false, title = "", quality = "720p", fresh = false } = options;
   const pool = resolveDownloadPool({ server, provider: preferredProvider, lang, multiLang });
   const { poolMode, preferredProvider: effectivePref, normalizedLang } = pool;
   const normalizedQuality = normalizeQuality(quality);
@@ -549,6 +630,7 @@ export async function resolveOrAwaitEpisodeMp4(anilistId, episode, audio = "sub"
     preferredProvider: effectivePref,
     lang: normalizedLang,
     multiLang,
+    title,
     quality: normalizedQuality,
   });
 }
@@ -562,14 +644,17 @@ export function serveMp4File(req, res, filePath, downloadFilename) {
   const range = req.headers.range;
 
   const sanitizedFilename = (downloadFilename || path.basename(filePath))
-    .replace(/[^a-zA-Z0-9_\-.]/g, "_");
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const asciiFallback = sanitizedFilename.replace(/[^\x20-\x7E]/g, "");
 
   const commonHeaders = {
     "Content-Type": "video/mp4",
-    "Content-Disposition": `attachment; filename="${encodeURIComponent(sanitizedFilename)}"`,
+    "Content-Disposition": `attachment; filename="${asciiFallback || "episode.mp4"}"; filename*=UTF-8''${encodeURIComponent(sanitizedFilename)}`,
     "Accept-Ranges": "bytes",
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length",
+    "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, Content-Disposition",
   };
 
   if (req.method === "HEAD") {

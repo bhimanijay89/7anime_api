@@ -105,6 +105,7 @@ async function handleDownload(req, res) {
     }
     const serverNum = (parsedUrl.searchParams.get("server") || "").trim();
     const multiLang = (parsedUrl.searchParams.get("multiLang") || "").trim();
+    const titleParam = (parsedUrl.searchParams.get("title") || "").trim();
     const lang = parsedUrl.searchParams.get("lang") || ((serverNum === "2" || provider === "animesalt" || provider === "nxsha") ? "hin" : "");
     const quality = (parsedUrl.searchParams.get("quality") || "720p").trim().toLowerCase();
     const mode = (parsedUrl.searchParams.get("mode") || "").trim().toLowerCase();
@@ -127,13 +128,14 @@ async function handleDownload(req, res) {
         preferredProvider: provider,
         lang,
         multiLang,
+        title: titleParam,
         quality,
         fresh: parsedUrl.searchParams.get("fresh") === "1",
         baseUrl: `http://127.0.0.1:${PORT}`,
       });
 
       const publicOrigin = resolveExternalOrigin(req);
-      const outputFilename = formatDownloadFilename(job.result || { lang, quality }, anilistId, episode, lang, filename);
+      const outputFilename = formatDownloadFilename(job.result || { animeTitle: job.animeTitle || titleParam, lang, quality }, anilistId, episode, lang, filename);
       const dlObj = new URL("/download", publicOrigin);
       dlObj.searchParams.set("anilistId", String(anilistId));
       dlObj.searchParams.set("episode", String(episode));
@@ -142,6 +144,7 @@ async function handleDownload(req, res) {
       if (provider) dlObj.searchParams.set("provider", provider);
       if (lang) dlObj.searchParams.set("lang", lang);
       if (multiLang) dlObj.searchParams.set("multiLang", multiLang);
+      if (titleParam || job.animeTitle) dlObj.searchParams.set("title", job.animeTitle || titleParam);
       dlObj.searchParams.set("quality", job.quality || quality);
       dlObj.searchParams.set("filename", outputFilename);
 
@@ -157,6 +160,7 @@ async function handleDownload(req, res) {
         jobId: job.jobId,
         poolMode: job.poolMode,
         providersToTry: job.providersToTry,
+        animeTitle: job.animeTitle || job.result?.animeTitle || titleParam || null,
         quality: job.quality || quality,
         progress: job.progress || { current: 0, total: 0, percent: 0 },
         ...(job.elapsedMs !== undefined ? { elapsedMs: job.elapsedMs } : {}),
@@ -184,6 +188,7 @@ async function handleDownload(req, res) {
         preferredProvider: provider,
         lang,
         multiLang,
+        title: titleParam,
         quality,
         fresh: parsedUrl.searchParams.get("fresh") === "1",
         signal: abortController.signal,

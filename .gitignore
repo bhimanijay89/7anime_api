@@ -21,3 +21,6 @@ temp/
 
 # Logs
 *.log
+
+# Rust build artifacts
+rust/*/target/

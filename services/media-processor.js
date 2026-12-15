@@ -59,6 +59,50 @@ export const FFMPEG_PATH = FFMPEG_CANDIDATE_LIST[0];
 export const FFPROBE_PATH = FFPROBE_CANDIDATE_LIST[0];
 console.log(`[MediaProcessor] FFmpeg ready: primary='${FFMPEG_PATH}' (-version exit 0), fallbacks=${FFMPEG_CANDIDATE_LIST.slice(1).join(", ") || "none"}`);
 
+function resolveRustDownloader() {
+  const candidates = [
+    process.env.RUST_DL_PATH,
+    path.resolve("rust/7anime-dl/target/release/7anime-dl.exe"),
+    path.resolve("rust/7anime-dl/target/release/7anime-dl"),
+  ].filter(Boolean);
+
+  for (const bin of candidates) {
+    if (!fs.existsSync(bin)) continue;
+    try {
+      const check = spawnSync(bin, ["--help"], { timeout: 3000, stdio: "ignore" });
+      if (!check.error && !check.signal && check.status === 0) {
+        return bin;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+export const RUST_DL_PATH = resolveRustDownloader();
+console.log(`[MediaProcessor] Rust 7anime-dl sidecar: ${RUST_DL_PATH ? `enabled (${RUST_DL_PATH})` : "not built (using Node.js pipeline fallback)"}`);
+
+async function runRustDownloader(jobSpec, signal = null) {
+  if (!RUST_DL_PATH) throw new Error("Rust 7anime-dl sidecar unavailable");
+  const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const jobFile = path.join(path.dirname(jobSpec.outputPath), `.job_${stamp}.json`);
+  await fs.promises.writeFile(jobFile, JSON.stringify(jobSpec), "utf8");
+  try {
+    const { stdout } = await execFileAsync(RUST_DL_PATH, ["--job-file", jobFile], {
+      maxBuffer: 2 * 1024 * 1024,
+      timeout: 600_000,
+      signal: signal || undefined,
+    });
+    const lastLine = String(stdout || "").trim().split(/\r?\n/).filter(Boolean).pop() || "{}";
+    let parsed = {};
+    try { parsed = JSON.parse(lastLine); } catch {}
+    const rssMb = parsed.rssKb ? (parsed.rssKb / 1024).toFixed(1) : "n/a";
+    console.log(`[MediaProcessor] Rust 7anime-dl completed: ${parsed.segments ?? "?"} segments, ${parsed.bytes ?? "?"} bytes, peakRSS=${rssMb}MB, elapsed=${parsed.elapsedMs ?? "?"}ms`);
+    return parsed;
+  } finally {
+    try { fs.unlinkSync(jobFile); } catch {}
+  }
+}
+
 async function runFfmpeg(args, opts = {}) {
   let lastError = null;
   for (let i = 0; i < FFMPEG_CANDIDATE_LIST.length; i++) {
@@ -516,6 +560,7 @@ export async function resolveHlsSegments(streamUrl, headers = {}, isSettlar = fa
   let text = await masterRes.text();
   let mediaUrl = streamUrl;
   let audioDetails = null;
+  let chosenAudio = null;
   let selectedAudioLang = "";
 
   let effectiveLang = requestedLang;
@@ -527,7 +572,7 @@ export async function resolveHlsSegments(streamUrl, headers = {}, isSettlar = fa
 
   if (text.includes("#EXT-X-STREAM-INF")) {
     const audioTracks = parseMasterAudioRenditions(text, streamUrl);
-    const chosenAudio = selectAudioRendition(audioTracks, effectiveLang);
+    chosenAudio = selectAudioRendition(audioTracks, effectiveLang);
     selectedAudioLang = chosenAudio?.langCode || normalizeAudioLangCode(effectiveLang);
 
     const lines = text.split(/\r?\n/);
@@ -556,6 +601,7 @@ export async function resolveHlsSegments(streamUrl, headers = {}, isSettlar = fa
 
   return {
     mediaUrl,
+    audioUrl: chosenAudio?.uri || null,
     segments: videoDetails.mediaUrls,
     audioSegments: audioDetails?.mediaUrls || [],
     videoDetails,
@@ -687,7 +733,7 @@ export async function downloadHlsToMp4(streamUrl, options = {}, outputPath) {
   const headers = {};
   if (referer) headers.Referer = referer;
 
-  let { videoDetails, audioDetails, selectedAudioLang } = await resolveHlsSegments(streamUrl, headers, isSettlar, signal, lang, quality);
+  let { mediaUrl, audioUrl, videoDetails, audioDetails, selectedAudioLang } = await resolveHlsSegments(streamUrl, headers, isSettlar, signal, lang, quality);
   const effectiveAudioLang = normalizeAudioLangCode(selectedAudioLang || lang);
 
   const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -702,43 +748,73 @@ export async function downloadHlsToMp4(streamUrl, options = {}, outputPath) {
     : signal || timeoutController.signal;
 
   try {
-    const hasAudioTrack = Boolean(audioDetails);
-    console.log(`[MediaProcessor] 6-worker parallel fetch: ${videoDetails.mediaUrls.length} video + ${audioDetails?.mediaUrls.length || 0} audio (${effectiveAudioLang || "default"})...`);
-
-    await downloadPlaylistToLocalM3u8(videoDetails, "v", segDir, "video.m3u8", headers, isSettlar, mergedSignal, onProgress);
-    videoDetails = null;
-    if (audioDetails) {
-      await downloadPlaylistToLocalM3u8(audioDetails, "a", segDir, "audio.m3u8", headers, isSettlar, mergedSignal, null);
-      audioDetails = null;
+    let rustSucceeded = false;
+    if (RUST_DL_PATH) {
+      try {
+        const vUnwrapped = unwrapDirectCdnTarget(mediaUrl, headers);
+        const aUnwrapped = audioUrl ? unwrapDirectCdnTarget(audioUrl, headers) : null;
+        await runRustDownloader({
+          mode: "hls",
+          videoPlaylistUrl: vUnwrapped.targetUrl,
+          audioPlaylistUrl: aUnwrapped ? aUnwrapped.targetUrl : null,
+          headers: vUnwrapped.headers,
+          ffmpegPath: FFMPEG_PATH,
+          outputPath: tempRawMp4,
+          lang: effectiveAudioLang,
+          concurrency: 20,
+        }, mergedSignal);
+        const rustProbe = await probeMedia(tempRawMp4);
+        if (rustProbe.isValid) {
+          rustSucceeded = true;
+        } else {
+          try { if (fs.existsSync(tempRawMp4)) fs.unlinkSync(tempRawMp4); } catch {}
+        }
+      } catch (rustErr) {
+        if (mergedSignal?.aborted) throw rustErr;
+        console.warn(`[MediaProcessor] Rust 7anime-dl fallback triggered: ${rustErr.message}`);
+        try { if (fs.existsSync(tempRawMp4)) fs.unlinkSync(tempRawMp4); } catch {}
+      }
     }
 
-    const ffmpegArgs = [
-      "-hide_banner",
-      "-loglevel", "error",
-      "-y",
-      "-threads", "1",
-      "-allowed_extensions", "ALL",
-      "-protocol_whitelist", "file,crypto,data",
-      "-i", "video.m3u8",
-      ...(hasAudioTrack ? [
+    if (!rustSucceeded) {
+      const hasAudioTrack = Boolean(audioDetails);
+      console.log(`[MediaProcessor] 6-worker parallel fetch: ${videoDetails.mediaUrls.length} video + ${audioDetails?.mediaUrls.length || 0} audio (${effectiveAudioLang || "default"})...`);
+
+      await downloadPlaylistToLocalM3u8(videoDetails, "v", segDir, "video.m3u8", headers, isSettlar, mergedSignal, onProgress);
+      videoDetails = null;
+      if (audioDetails) {
+        await downloadPlaylistToLocalM3u8(audioDetails, "a", segDir, "audio.m3u8", headers, isSettlar, mergedSignal, null);
+        audioDetails = null;
+      }
+
+      const ffmpegArgs = [
+        "-hide_banner",
+        "-loglevel", "error",
+        "-y",
+        "-threads", "1",
         "-allowed_extensions", "ALL",
         "-protocol_whitelist", "file,crypto,data",
-        "-i", "audio.m3u8",
-        "-map", "0:v:0",
-        "-map", "1:a:0",
-        "-shortest",
-      ] : [
-        "-map", "0:v:0",
-        "-map", "0:a:0?",
-      ]),
-      "-c", "copy",
-      ...(effectiveAudioLang && /^[a-z]{3}$/i.test(effectiveAudioLang) ? ["-metadata:s:a:0", `language=${effectiveAudioLang}`] : []),
-      "-movflags", "+faststart",
-      tempRawMp4,
-    ];
+        "-i", "video.m3u8",
+        ...(hasAudioTrack ? [
+          "-allowed_extensions", "ALL",
+          "-protocol_whitelist", "file,crypto,data",
+          "-i", "audio.m3u8",
+          "-map", "0:v:0",
+          "-map", "1:a:0",
+          "-shortest",
+        ] : [
+          "-map", "0:v:0",
+          "-map", "0:a:0?",
+        ]),
+        "-c", "copy",
+        ...(effectiveAudioLang && /^[a-z]{3}$/i.test(effectiveAudioLang) ? ["-metadata:s:a:0", `language=${effectiveAudioLang}`] : []),
+        "-movflags", "+faststart",
+        tempRawMp4,
+      ];
 
-    console.log(`[MediaProcessor] Muxing local playlists (-c copy, -threads 1) for audio=${effectiveAudioLang || "default"}...`);
-    await runFfmpeg(ffmpegArgs, { cwd: segDir, timeout: 120_000 });
+      console.log(`[MediaProcessor] Muxing local playlists (-c copy, -threads 1) for audio=${effectiveAudioLang || "default"}...`);
+      await runFfmpeg(ffmpegArgs, { cwd: segDir, timeout: 120_000 });
+    }
 
     const probe = await probeMedia(tempRawMp4);
     if (!probe.isValid) {
@@ -802,6 +878,28 @@ export async function downloadDirectMp4(streamUrl, options = {}, outputPath) {
   const tempPath = outputPath.replace(/\.mp4$/i, "") + `.tmp_${Date.now()}.mp4`;
 
   try {
+    if (RUST_DL_PATH) {
+      try {
+        await runRustDownloader({
+          mode: "direct",
+          directUrl: streamUrl,
+          headers,
+          ffmpegPath: FFMPEG_PATH,
+          outputPath,
+          lang: "",
+          concurrency: 20,
+        }, signal);
+        const rustProbe = await probeMedia(outputPath);
+        if (rustProbe.isValid) {
+          return { success: true, outputPath, probe: rustProbe };
+        }
+        try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch {}
+      } catch (rustErr) {
+        if (signal?.aborted) throw rustErr;
+        console.warn(`[MediaProcessor] Rust direct MP4 fallback triggered: ${rustErr.message}`);
+      }
+    }
+
     const res = await fetchStreamAsset(streamUrl, headers, false, signal);
     if (!res.ok) throw new Error(`HTTP ${res.status} fetching MP4 stream: ${streamUrl}`);
 

@@ -748,8 +748,33 @@
     if (autoPlayState && autoPlayState.activeServer === 1) armStallWatchdog("network stall");
   });
 
+  const PLAYER_LANG_LABELS = {
+    hin: "Hindi", tam: "Tamil", tel: "Telugu", mal: "Malayalam",
+    ben: "Bengali", mar: "Marathi", kan: "Kannada", eng: "English",
+    kor: "Korean", fra: "French", spa: "Spanish", multi: "Multi-Audio"
+  };
+
+  function getResolvedTitleForId(id) {
+    if (window.activeAnimeTitle && String(window.activeAnimeId || "") === String(id || "")) {
+      return window.activeAnimeTitle;
+    }
+    return "";
+  }
+
+  function buildCleanEpisodeBaseName(title, ep, langCode = "") {
+    const raw = String(title || "Anime")
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim() || "Anime";
+    const lc = String(langCode || "").trim().toLowerCase();
+    const langLabel = lc && lc !== "jpn" ? (PLAYER_LANG_LABELS[lc] || (lc.charAt(0).toUpperCase() + lc.slice(1))) : "";
+    return langLabel ? `${raw} - Episode ${ep} (${langLabel})` : `${raw} - Episode ${ep}`;
+  }
+
   function selectPreset(id, title) {
     document.getElementById("anilistId").value = id;
+    window.activeAnimeId = String(id);
+    window.activeAnimeTitle = title;
     playerTitle.innerText = `Selected ${title} (ID: ${id}) — Click "Play Server 1 (Auto)" or "Scan 6 Providers"`;
   }
 
@@ -944,6 +969,10 @@
         return;
       }
       const defaultCode = getDefaultLangCode(data.server2);
+      if (data.title) {
+        window.activeAnimeId = String(id);
+        window.activeAnimeTitle = data.title;
+      }
       window.activeAnimeSaltLang = defaultCode || "hin";
       autoPlayState = {
         anilistId: id,
@@ -1380,6 +1409,8 @@
     dlUrl.searchParams.set("audio", audio);
     dlUrl.searchParams.set("server", serverParam);
     dlUrl.searchParams.set("quality", quality);
+    const knownTitle = getResolvedTitleForId(id);
+    if (knownTitle) dlUrl.searchParams.set("title", knownTitle);
     if (activeProv) dlUrl.searchParams.set("provider", activeProv);
     if (lang) dlUrl.searchParams.set("lang", lang);
 
@@ -1396,7 +1427,7 @@
     const modalTitle = document.getElementById("modalTitle");
     const modalBody = document.getElementById("modalBody");
 
-    const id = document.getElementById("anilistId").value || "anime";
+    const id = document.getElementById("anilistId").value || "";
     const ep = document.getElementById("epNum").value || "1";
     const audio = document.getElementById("audioSelect").value || "sub";
     const quality = document.getElementById("dlQualitySelect")?.value || "720p";
@@ -1406,14 +1437,17 @@
     const saltCode = isServer2Prov
       ? (window.activeAnimeSaltLang || getDefaultLangCode(data) || "hin")
       : "";
-    const filenameBase = saltCode
-      ? `${providerKey}_anilist_${id}-EP${ep}-${saltCode.toUpperCase()}-${quality}`
-      : `${providerKey}_anilist_${id}_ep${ep}_${audio}-${quality}`;
+    const knownTitle = isCustom ? "Custom Video" : (getResolvedTitleForId(id) || "Anime");
+    const filenameBase = buildCleanEpisodeBaseName(knownTitle, ep, saltCode);
+    const titleParam = !isCustom && knownTitle && knownTitle !== "Anime" ? `&title=${encodeURIComponent(knownTitle)}` : "";
     const saltLang = saltCode ? `&lang=${encodeURIComponent(saltCode)}` : "";
+    const explicitFilenameParam = isCustom || (knownTitle && knownTitle !== "Anime")
+      ? `&filename=${encodeURIComponent(filenameBase + ".mp4")}`
+      : "";
     const downloadUrl = isCustom
       ? `${window.location.origin}/download?url=${encodeURIComponent(data.streamUrl)}&filename=${encodeURIComponent(filenameBase)}.mp4&quality=${encodeURIComponent(quality)}`
-      : `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&server=${modalServer}&provider=${encodeURIComponent(providerKey)}${saltLang}&quality=${encodeURIComponent(quality)}&filename=${encodeURIComponent(filenameBase)}.mp4`;
-    const autoFallbackUrl = `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&server=${modalServer}${saltLang}&quality=${encodeURIComponent(quality)}&filename=${encodeURIComponent(filenameBase)}_auto.mp4`;
+      : `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&server=${modalServer}&provider=${encodeURIComponent(providerKey)}${saltLang}${titleParam}&quality=${encodeURIComponent(quality)}${explicitFilenameParam}`;
+    const autoFallbackUrl = `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&server=${modalServer}${saltLang}${titleParam}&quality=${encodeURIComponent(quality)}${explicitFilenameParam}`;
 
     modalTitle.innerText = `⬇️ Download Video Options (${providerKey.toUpperCase()})`;
     let html = `

@@ -10,6 +10,8 @@ import anipmHandler from "../providers/anipm.js";
 import animesaltHandler, { getEpisodes as getAnimesaltEpisodes } from "../providers/animesalt.js";
 import nxshaHandler from "../providers/nxsha.js";
 
+import { resolveLangDisplayLabel, sanitizeCleanTitle } from "./download-service.js";
+
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
 
@@ -45,23 +47,15 @@ const MASTER_FETCH_TIMEOUT_MS = 8000;
 const PROVIDER_FETCH_TIMEOUT_MS = 18_000;
 const downloadInflight = new Map();
 
-function sanitizeFilenamePart(value, fallback = "Anime") {
-  const cleaned = String(value ?? "")
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, " ")
-    .replace(/\s+/g, "_")
-    .replace(/^[_.-]+|[_.-]+$/g, "");
-  return cleaned || fallback;
-}
-
 function buildFilename(animeTitle, epNumber, quality, isM3U8 = true, langCode = "") {
-  const titlePart = sanitizeFilenamePart(animeTitle, "Anime");
-  const epPart = epNumber !== null && epNumber !== undefined ? String(epNumber) : "1";
-  const langPart = langCode ? sanitizeFilenamePart(String(langCode).toUpperCase(), "") : "";
-  const qualityPart = sanitizeFilenamePart(quality || "auto", "auto");
+  void quality;
   void isM3U8;
-  return langPart
-    ? `${titlePart}-EP${epPart}-${langPart}-${qualityPart}.mp4`
-    : `${titlePart}-EP${epPart}-${qualityPart}.mp4`;
+  const titlePart = sanitizeCleanTitle(animeTitle, "Anime");
+  const epPart = epNumber !== null && epNumber !== undefined ? String(epNumber) : "1";
+  const langLabel = resolveLangDisplayLabel(langCode);
+  return langLabel
+    ? `${titlePart} - Episode ${epPart} (${langLabel}).mp4`
+    : `${titlePart} - Episode ${epPart}.mp4`;
 }
 
 function qualityRank(quality) {
@@ -513,8 +507,9 @@ export async function resolveEpisodeDownloads(request, routeProvider = null) {
   if (cached && isFresh(cached)) return cached.data;
 
   return dedupeInflight(downloadInflight, cacheKey, async () => {
-    const media = await getMedia(anilistId).catch(() => null);
-    const animeTitle = media?.title?.english || media?.title?.romaji || "Anime";
+    const explicitTitle = (url.searchParams.get("title") || "").trim();
+    const media = explicitTitle ? null : await getMedia(anilistId).catch(() => null);
+    const animeTitle = explicitTitle || media?.title?.english || media?.title?.romaji || "Anime";
 
     let result = null;
     let lastError = null;
