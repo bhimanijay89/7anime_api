@@ -112,6 +112,7 @@ async function handleDownload(req, res) {
       const result = await generateEpisodeMp4(anilistId, episode, audio, {
         preferredProvider: provider,
         lang,
+        fresh: parsedUrl.searchParams.get("fresh") === "1",
         signal: abortController.signal,
         baseUrl: `http://127.0.0.1:${PORT}`
       });

@@ -1,9 +1,28 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { dedupeInflight, withTimeout } from "../core/http.js";
 import { downloadHlsToMp4, downloadDirectMp4, probeMedia } from "./media-processor.js";
 import { discoverSubtitles, downloadSubtitleTrack, muxSubtitlesIntoMp4 } from "./subtitle-service.js";
 import { getMedia } from "../core/anilist.js";
+import { getEpisodes as getAnimesaltEpisodes } from "../providers/animesalt.js";
+
+const downloadInflight = new Map();
+const TEMP_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour
+
+function pruneOldTempDownloads() {
+  try {
+    const cutoff = Date.now() - TEMP_MAX_AGE_MS;
+    for (const entry of fs.readdirSync(DOWNLOAD_TEMP_DIR)) {
+      const fullPath = path.join(DOWNLOAD_TEMP_DIR, entry);
+      try {
+        if (fs.statSync(fullPath).mtimeMs < cutoff) {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+        }
+      } catch {}
+    }
+  } catch {}
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,15 +50,16 @@ export async function resolveProviderStream(provider, anilistId, episode, audio,
   try {
     let watchPath = `/watch/${provider}/${anilistId}/${audio}/${provider}-${episode}`;
     if (provider === "animesalt" && /^\d+(?:\.\d+)?$/.test(String(episode))) {
-      const epRes = await fetch(`${baseUrl}/episodes/animesalt/${anilistId}?map=false`, {
-        signal: AbortSignal.timeout(15000),
-      });
-      if (epRes.ok) {
-        const epJson = await epRes.json();
-        const list = epJson?.animesalt?.episodes?.[audio] ?? epJson?.animesalt?.episodes?.sub ?? [];
-        const match = list.find((item) => Number(item.number) === Number(episode));
-        if (match?.id) watchPath = match.id.startsWith("/") ? match.id : `/${match.id}`;
-      }
+      const epJson = await withTimeout(
+        () => getAnimesaltEpisodes(anilistId, { skipAudioProbe: true }),
+        20000,
+        "AnimeSalt episodes"
+      ).catch(() => null);
+      const list = epJson?.episodes?.[audio] ?? epJson?.episodes?.sub ?? [];
+      const match = list.find((item) => Number(item.number) === Number(episode));
+      if (match?.id) watchPath = match.id.startsWith("/") ? match.id : `/${match.id}`;
+    } else if (provider === "nxsha" && /^\d+(?:\.\d+)?$/.test(String(episode))) {
+      watchPath = `/watch/nxsha/${anilistId}/${audio}/${episode}`;
     }
     const watchObj = new URL(watchPath, baseUrl);
     const effectiveLang = (provider === "animesalt" || provider === "nxsha") ? (lang || "hin") : "";
@@ -107,42 +127,51 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
     onProgress = null
   } = options;
 
-  // Determine provider trial order
-  const providersToTry = preferredProvider
-    ? [preferredProvider, ...PROVIDER_PRIORITY.filter((p) => p !== preferredProvider)]
-    : [...PROVIDER_PRIORITY];
+  const normalizedLang = String(lang || (preferredProvider === "animesalt" ? "hin" : "")).trim().toLowerCase();
+  const multiLangProviders = ["animesalt", "nxsha"];
+  // When a specific dubbed/regional language (e.g. hin, tam, tel) is requested, avoid falling back to jpn-only providers
+  const providersToTry = (normalizedLang && normalizedLang !== "jpn" && normalizedLang !== "eng")
+    ? (preferredProvider && multiLangProviders.includes(preferredProvider)
+        ? [preferredProvider, ...multiLangProviders.filter((p) => p !== preferredProvider)]
+        : multiLangProviders)
+    : preferredProvider
+      ? [preferredProvider, ...PROVIDER_PRIORITY.filter((p) => p !== preferredProvider)]
+      : [...PROVIDER_PRIORITY];
 
   const errors = [];
-
-  const normalizedLang = String(lang || (preferredProvider === "animesalt" ? "hin" : "")).trim().toLowerCase();
   const cacheKey = `ep_${anilistId}_${episode}_${audio}${preferredProvider ? `_${preferredProvider}` : ""}${normalizedLang ? `_${normalizedLang}` : ""}`;
-  const existingFiles = fs.readdirSync(DOWNLOAD_TEMP_DIR).filter((f) => f.startsWith(`${cacheKey}_`) && f.endsWith(".mp4"));
-  for (const existing of existingFiles) {
-    const fullPath = path.join(DOWNLOAD_TEMP_DIR, existing);
-    const probe = await probeMedia(fullPath);
-    if (probe.isValid) {
-      // If user requested sub audio (and not a dub/multi-audio animesalt/nxsha file without subtitles), check subtitle embedding
-      const hasLangOverride = Boolean(preferredProvider === "animesalt" || preferredProvider === "nxsha" || normalizedLang);
-      if (audio === "sub" && !hasLangOverride && !probe.hasSubtitles && !options.reuseNoSubCache) {
-        console.log(`[DownloadService] Cached MP4 for ${cacheKey} lacks subtitles; re-resolving with subtitle muxing...`);
+
+  pruneOldTempDownloads();
+
+  if (!options.fresh) {
+    const existingFiles = fs.readdirSync(DOWNLOAD_TEMP_DIR).filter((f) => f.startsWith(`${cacheKey}_`) && f.endsWith(".mp4"));
+    for (const existing of existingFiles) {
+      const fullPath = path.join(DOWNLOAD_TEMP_DIR, existing);
+      const probe = await probeMedia(fullPath);
+      if (probe.isValid) {
+        const hasLangOverride = Boolean(preferredProvider === "animesalt" || preferredProvider === "nxsha" || normalizedLang);
+        if (audio === "sub" && !hasLangOverride && !probe.hasSubtitles && !options.reuseNoSubCache) {
+          console.log(`[DownloadService] Cached MP4 for ${cacheKey} lacks subtitles; re-resolving with subtitle muxing...`);
+        } else {
+          const media = await getMedia(anilistId).catch(() => null);
+          const animeTitle = media?.title?.english || media?.title?.romaji || "";
+          console.log(`[DownloadService] Reusing existing validated MP4 for ${cacheKey}: ${existing}`);
+          return {
+            filePath: fullPath,
+            provider: preferredProvider || existing.split("_")[4] || "cached",
+            lang: normalizedLang,
+            animeTitle,
+            probe,
+            cached: true
+          };
+        }
       } else {
-        const media = await getMedia(anilistId).catch(() => null);
-        const animeTitle = media?.title?.english || media?.title?.romaji || "";
-        console.log(`[DownloadService] Reusing existing validated MP4 for ${cacheKey}: ${existing}`);
-        return {
-          filePath: fullPath,
-          provider: preferredProvider || existing.split("_")[4] || "cached",
-          lang: normalizedLang,
-          animeTitle,
-          probe,
-          cached: true
-        };
+        try { fs.unlinkSync(fullPath); } catch {}
       }
-    } else {
-      try { fs.unlinkSync(fullPath); } catch { }
     }
   }
 
+  return dedupeInflight(downloadInflight, `${cacheKey}:${options.fresh ? "fresh" : "std"}`, async () => {
   for (const provider of providersToTry) {
     if (signal?.aborted) throw new Error("Download cancelled");
 
@@ -254,6 +283,7 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
   }
 
   throw new Error(`All eligible providers failed to generate a valid MP4: ${JSON.stringify(errors)}`);
+  });
 }
 
 /**
@@ -305,6 +335,7 @@ export function serveMp4File(req, res, filePath, downloadFilename) {
       ...commonHeaders,
     });
 
+    res.on("close", () => fileStream.destroy());
     fileStream.pipe(res);
   } else {
     res.writeHead(200, {
@@ -312,6 +343,8 @@ export function serveMp4File(req, res, filePath, downloadFilename) {
       ...commonHeaders,
     });
 
-    fs.createReadStream(filePath).pipe(res);
+    const fileStream = fs.createReadStream(filePath);
+    res.on("close", () => fileStream.destroy());
+    fileStream.pipe(res);
   }
 }

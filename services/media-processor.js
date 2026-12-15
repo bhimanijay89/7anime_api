@@ -1,9 +1,10 @@
-import { spawn, execFile } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
 import ffprobeInstaller from "@ffprobe-installer/ffprobe";
+import { initHttpKeepAlive } from "../core/http.js";
 import { wreqFetch } from "../core/wreq.js";
 
 const execFileAsync = promisify(execFile);
@@ -173,45 +174,124 @@ function selectAudioRendition(tracks, requestedLang = "") {
   return tracks.find((t) => t.isDefault) ?? tracks[0];
 }
 
-function parseMediaPlaylistSegments(playlistText, playlistUrl) {
-  const segments = [];
+function parseMediaPlaylistDetails(playlistText, playlistUrl) {
+  const entries = [];
+  const keyUris = [];
+  const mapUris = [];
+  let pendingDuration = 6;
+  let targetDuration = 10;
+
   for (const rawLine of playlistText.split(/\r?\n/)) {
     const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
+    if (!line) continue;
+    const td = line.match(/^#EXT-X-TARGETDURATION:(\d+(?:\.\d+)?)/i);
+    if (td) {
+      targetDuration = Math.ceil(Number(td[1])) || 10;
+      continue;
+    }
+    const inf = line.match(/^#EXTINF:([\d.]+)/i);
+    if (inf) {
+      pendingDuration = Number(inf[1]) || 6;
+      continue;
+    }
+    if (/^#EXT-X-KEY:/i.test(line)) {
+      const u = line.match(/URI="([^"]+)"/i)?.[1];
+      let abs = "";
+      try { if (u) abs = new URL(u, playlistUrl).href; } catch {}
+      const keyIdx = abs ? keyUris.push(abs) - 1 : -1;
+      entries.push({ kind: "key", line, uri: abs, keyIdx });
+      continue;
+    }
+    if (/^#EXT-X-MAP:/i.test(line)) {
+      const u = line.match(/URI="([^"]+)"/i)?.[1];
+      let abs = "";
+      try { if (u) abs = new URL(u, playlistUrl).href; } catch {}
+      const mapIdx = abs ? mapUris.push(abs) - 1 : -1;
+      entries.push({ kind: "map", line, uri: abs, mapIdx });
+      continue;
+    }
+    if (line.startsWith("#")) continue;
     try {
-      segments.push(new URL(line, playlistUrl).href);
+      entries.push({ kind: "seg", duration: pendingDuration, url: new URL(line, playlistUrl).href });
+      pendingDuration = 6;
     } catch {}
   }
-  return segments;
+
+  return {
+    targetDuration,
+    entries,
+    mediaUrls: entries.filter((e) => e.kind === "seg").map((e) => e.url),
+  };
 }
 
-/**
- * Fetch helper that selects wreqFetch (with Chrome TLS impersonation) for
- * Settlar/Cloudflare-protected streams and standard fetch for standard CDNs.
- */
-async function fetchStreamAsset(url, headers = {}, isSettlar = false, signal = null) {
+function unwrapDirectCdnTarget(url, defaultHeaders = {}) {
   let targetUrl = url;
-  // Fast-path for server-side FFmpeg downloads: unwrap local /stream/animesalt?resource=... pointing to as-cdn
-  // so 1,000+ chunks aren't double-copied over loopback HTTP.
+  const derivedHeaders = { ...defaultHeaders };
+
   try {
     const pre = new URL(url);
     if (pre.pathname.startsWith("/stream/animesalt/") && pre.searchParams.has("resource")) {
       const inner = Buffer.from(pre.searchParams.get("resource"), "base64url").toString("utf8");
-      if (/^https:\/\/as-cdn\d*\.[a-z0-9-]+\/p\//i.test(inner)) {
+      if (/^https:\/\//i.test(inner)) {
         targetUrl = inner;
+      }
+    } else if (pre.pathname === "/proxy/hls" && pre.searchParams.has("url")) {
+      const inner = pre.searchParams.get("url") || "";
+      if (/^https?:\/\//i.test(inner)) {
+        targetUrl = inner;
+        const innerRef = pre.searchParams.get("ref") || pre.searchParams.get("referer") || "";
+        if (innerRef) derivedHeaders.Referer = innerRef;
+        const innerUa = pre.searchParams.get("ua") || "";
+        if (innerUa) derivedHeaders["User-Agent"] = innerUa;
       }
     }
   } catch {}
 
   const parsed = new URL(targetUrl);
+  if (/ravok/i.test(parsed.hostname) && parsed.pathname.includes("/hls/") && !derivedHeaders.Referer) {
+    derivedHeaders.Referer = "https://ravok.buzz/";
+  }
+
+  return { targetUrl, parsed, headers: derivedHeaders };
+}
+
+function stripFakePngPrefix(buf) {
+  if (buf.length < 380) return buf;
+  if (buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) return buf;
+  const limit = Math.min(buf.length - 376, 8192);
+  for (let start = 4; start < limit; start++) {
+    if (buf[start] === 0x47 && buf[start + 188] === 0x47 && buf[start + 376] === 0x47) {
+      return buf.subarray(start);
+    }
+  }
+  return buf;
+}
+
+/**
+ * Fetch helper using persistent undici keep-alive connections for standard CDNs
+ * and wreqFetch Chrome TLS impersonation for Settlar/Cloudflare streams.
+ */
+async function fetchStreamAsset(url, headers = {}, isSettlar = false, signal = null, timeoutMs = 6000) {
+  await initHttpKeepAlive();
+  const { targetUrl, parsed, headers: unwrappedHeaders } = unwrapDirectCdnTarget(url, headers);
   const needsWreq = isSettlar || parsed.hostname.includes("settlar.io") || parsed.hostname.includes("anipm");
   const isAsCdn = /^as-cdn\d*\.[a-z0-9-]+$/i.test(parsed.hostname);
-  const reqHeaders = isAsCdn
-    ? { "User-Agent": DEFAULT_UA, Accept: "*/*", Origin: "https://ravok.buzz" }
-    : { "User-Agent": DEFAULT_UA, Accept: "*/*", ...headers };
+  const isGoogle = /(?:^|\.)(?:googleusercontent\.com|googleapis\.com)$/i.test(parsed.hostname);
+
+  let reqHeaders;
+  if (isAsCdn) {
+    reqHeaders = { "User-Agent": DEFAULT_UA, Accept: "*/*", Origin: "https://ravok.buzz" };
+  } else if (isGoogle) {
+    reqHeaders = { "User-Agent": DEFAULT_UA, Accept: "*/*" };
+  } else {
+    reqHeaders = { "User-Agent": DEFAULT_UA, Accept: "*/*", ...unwrappedHeaders };
+    if (unwrappedHeaders.Referer && !reqHeaders.Origin) {
+      try { reqHeaders.Origin = new URL(unwrappedHeaders.Referer).origin; } catch {}
+    }
+  }
 
   if (needsWreq) {
-    const origin = headers.Referer ? new URL(headers.Referer).origin : parsed.origin;
+    const origin = reqHeaders.Referer ? new URL(reqHeaders.Referer).origin : parsed.origin;
     return wreqFetch(targetUrl, {
       session: "anipm",
       browser: "chrome_149",
@@ -225,8 +305,8 @@ async function fetchStreamAsset(url, headers = {}, isSettlar = false, signal = n
   }
 
   const reqSignal = signal && typeof AbortSignal.any === "function"
-    ? AbortSignal.any([signal, AbortSignal.timeout(12000)])
-    : signal || AbortSignal.timeout(12000);
+    ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+    : signal || AbortSignal.timeout(timeoutMs);
 
   return fetch(targetUrl, {
     signal: reqSignal,
@@ -236,20 +316,19 @@ async function fetchStreamAsset(url, headers = {}, isSettlar = false, signal = n
 }
 
 /**
- * Resolves an HLS URL (Master or Media playlist) to video and optional demuxed audio segment URLs.
+ * Resolves an HLS URL (Master or Media playlist) to parsed video and optional demuxed audio playlists.
  */
 export async function resolveHlsSegments(streamUrl, headers = {}, isSettlar = false, signal = null, requestedLang = "") {
-  const masterRes = await fetchStreamAsset(streamUrl, headers, isSettlar, signal);
+  const masterRes = await fetchStreamAsset(streamUrl, headers, isSettlar, signal, 10000);
   if (!masterRes.ok) {
     throw new Error(`Failed to fetch HLS playlist HTTP ${masterRes.status}: ${streamUrl}`);
   }
 
   let text = await masterRes.text();
   let mediaUrl = streamUrl;
-  let audioSegments = [];
+  let audioDetails = null;
   let selectedAudioLang = "";
 
-  // Extract requested lang from query param when caller omits it (e.g. /stream/animesalt/...?lang=hin)
   let effectiveLang = requestedLang;
   if (!effectiveLang) {
     try {
@@ -257,7 +336,6 @@ export async function resolveHlsSegments(streamUrl, headers = {}, isSettlar = fa
     } catch {}
   }
 
-  // Master Playlist with multiple variants: select highest bandwidth / 1080p + matching audio track
   if (text.includes("#EXT-X-STREAM-INF")) {
     const audioTracks = parseMasterAudioRenditions(text, streamUrl);
     const chosenAudio = selectAudioRendition(audioTracks, effectiveLang);
@@ -287,8 +365,8 @@ export async function resolveHlsSegments(streamUrl, headers = {}, isSettlar = fa
     }
 
     const [variantRes, audioRes] = await Promise.all([
-      bestVariant ? fetchStreamAsset(new URL(bestVariant, streamUrl).href, headers, isSettlar, signal) : Promise.resolve(null),
-      chosenAudio?.uri ? fetchStreamAsset(chosenAudio.uri, headers, isSettlar, signal) : Promise.resolve(null),
+      bestVariant ? fetchStreamAsset(new URL(bestVariant, streamUrl).href, headers, isSettlar, signal, 10000) : Promise.resolve(null),
+      chosenAudio?.uri ? fetchStreamAsset(chosenAudio.uri, headers, isSettlar, signal, 10000) : Promise.resolve(null),
     ]);
 
     if (bestVariant && variantRes?.ok) {
@@ -297,87 +375,122 @@ export async function resolveHlsSegments(streamUrl, headers = {}, isSettlar = fa
     }
     if (chosenAudio?.uri && audioRes?.ok) {
       const audioText = await audioRes.text();
-      audioSegments = parseMediaPlaylistSegments(audioText, chosenAudio.uri);
+      const parsedAudio = parseMediaPlaylistDetails(audioText, chosenAudio.uri);
+      if (parsedAudio.mediaUrls.length > 0) audioDetails = parsedAudio;
     }
   }
 
-  const segments = parseMediaPlaylistSegments(text, mediaUrl);
-  if (segments.length === 0) {
+  const videoDetails = parseMediaPlaylistDetails(text, mediaUrl);
+  if (videoDetails.mediaUrls.length === 0) {
     throw new Error(`No media segments found in HLS playlist: ${streamUrl}`);
   }
 
-  return { mediaUrl, segments, audioSegments, selectedAudioLang };
+  return {
+    mediaUrl,
+    segments: videoDetails.mediaUrls,
+    audioSegments: audioDetails?.mediaUrls || [],
+    videoDetails,
+    audioDetails,
+    selectedAudioLang,
+  };
 }
 
-async function downloadSegmentsToTsFile(segments, tsPath, headers, isSettlar, signal, onProgress = null) {
-  const CONCURRENCY = 10;
-  const total = segments.length;
-  let nextIdx = 0;
-  let finished = 0;
-  const bufferMap = new Map();
-  const writer = fs.createWriteStream(tsPath);
-  let aborted = false;
+const SEGMENT_CONCURRENCY = 16;
 
-  const worker = async () => {
-    while (nextIdx < total && !aborted && !signal?.aborted) {
-      while (bufferMap.size >= 16 && !aborted && !signal?.aborted) {
-        await new Promise((r) => setTimeout(r, 25));
+async function fetchBufferWithFastRetries(url, headers, isSettlar, signal, retries = 2) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (signal?.aborted) throw new Error("Download aborted");
+    try {
+      const res = await fetchStreamAsset(url, headers, isSettlar, signal, 6000);
+      if (res.ok) {
+        return stripFakePngPrefix(Buffer.from(await res.arrayBuffer()));
       }
-      if (aborted || signal?.aborted || nextIdx >= total) break;
-      const idx = nextIdx++;
-      const segUrl = segments[idx];
-      let buf = null;
-      for (let attempt = 1; attempt <= 3 && !buf && !aborted && !signal?.aborted; attempt++) {
-        try {
-          const res = await fetchStreamAsset(segUrl, headers, isSettlar, signal);
-          if (res.ok) {
-            buf = Buffer.from(await res.arrayBuffer());
-          }
-        } catch (err) {
-          if (attempt >= 3) {
-            console.warn(`Segment ${idx} failed after 3 attempts:`, err.message);
-          }
-        }
-      }
-      if (!aborted) bufferMap.set(idx, buf || Buffer.alloc(0));
-    }
-  };
-
-  const workers = Array.from({ length: Math.min(CONCURRENCY, total) }, () => worker());
-  try {
-    for (let writeIdx = 0; writeIdx < total; writeIdx++) {
-      if (signal?.aborted) throw new Error("Download aborted by user or timeout");
-      while (!bufferMap.has(writeIdx) && !signal?.aborted) {
-        await new Promise((r) => setTimeout(r, 15));
-      }
-      if (signal?.aborted) throw new Error("Download aborted by user or timeout");
-      const chunk = bufferMap.get(writeIdx);
-      bufferMap.delete(writeIdx);
-      if (chunk && chunk.length > 0) {
-        if (!writer.write(chunk)) {
-          await new Promise((r) => writer.once("drain", r));
-        }
-      }
-      finished++;
-      if (onProgress && (finished % 10 === 0 || finished === total)) {
-        onProgress({ current: finished, total, percent: Math.round((finished / total) * 100) });
+      if (res.status < 500 && attempt >= retries) return Buffer.alloc(0);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (attempt >= retries) {
+        console.warn(`Segment failed after ${retries + 1} attempts (${url.slice(0, 70)}):`, err.message);
       }
     }
-    await Promise.all(workers);
-    await new Promise((resolve, reject) => {
-      writer.on("error", reject);
-      writer.end(resolve);
-    });
-  } catch (err) {
-    aborted = true;
-    try { writer.destroy(); } catch {}
-    throw err;
   }
+  return Buffer.alloc(0);
 }
 
 /**
- * Downloads an HLS stream directly into a valid MP4 container using FFmpeg.
- * Supports both single-stream muxed HLS and multi-language demuxed audio renditions (e.g. AnimeSalt).
+ * Downloads all playlist segments + key/init resources using a 16-worker bounded pool directly to
+ * disk, and writes a local FFmpeg-ready `.m3u8` referencing local segment filenames.
+ */
+async function downloadPlaylistToLocalM3u8(details, prefix, segDir, m3u8Filename, headers, isSettlar, signal, onProgress = null) {
+  const jobs = [];
+  const segFilenames = new Map();
+  const keyFilenames = new Map();
+  const mapFilenames = new Map();
+
+  let segCounter = 0;
+  for (const entry of details.entries) {
+    if (entry.kind === "key" && entry.uri && !keyFilenames.has(entry.uri)) {
+      const fname = `${prefix}_key_${entry.keyIdx}.bin`;
+      keyFilenames.set(entry.uri, fname);
+      jobs.push({ url: entry.uri, filePath: path.join(segDir, fname) });
+    } else if (entry.kind === "map" && entry.uri && !mapFilenames.has(entry.uri)) {
+      const fname = `${prefix}_init_${entry.mapIdx}.mp4`;
+      mapFilenames.set(entry.uri, fname);
+      jobs.push({ url: entry.uri, filePath: path.join(segDir, fname) });
+    } else if (entry.kind === "seg") {
+      const fname = `${prefix}_${String(segCounter++).padStart(5, "0")}.ts`;
+      segFilenames.set(entry.url, fname);
+      jobs.push({ url: entry.url, filePath: path.join(segDir, fname) });
+    }
+  }
+
+  let nextIdx = 0;
+  let completed = 0;
+  const total = jobs.length;
+
+  async function worker() {
+    while (nextIdx < total && !signal?.aborted) {
+      const job = jobs[nextIdx++];
+      const buf = await fetchBufferWithFastRetries(job.url, headers, isSettlar, signal, 2);
+      if (signal?.aborted) throw new Error("Download aborted");
+      await fs.promises.writeFile(job.filePath, buf);
+      completed++;
+      if (onProgress && (completed % 25 === 0 || completed === total)) {
+        onProgress({ current: completed, total, percent: Math.round((completed / total) * 100) });
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(SEGMENT_CONCURRENCY, total) }, () => worker()));
+  if (signal?.aborted) throw new Error("Download aborted");
+
+  const outLines = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    `#EXT-X-TARGETDURATION:${details.targetDuration || 10}`,
+    "#EXT-X-MEDIA-SEQUENCE:0",
+  ];
+  for (const entry of details.entries) {
+    if (entry.kind === "key") {
+      const localKey = entry.uri ? keyFilenames.get(entry.uri) : "";
+      outLines.push(localKey ? entry.line.replace(/URI="([^"]+)"/i, `URI="${localKey}"`) : entry.line);
+    } else if (entry.kind === "map") {
+      const localMap = entry.uri ? mapFilenames.get(entry.uri) : "";
+      outLines.push(localMap ? entry.line.replace(/URI="([^"]+)"/i, `URI="${localMap}"`) : entry.line);
+    } else if (entry.kind === "seg") {
+      outLines.push(`#EXTINF:${entry.duration.toFixed(6)},`);
+      outLines.push(segFilenames.get(entry.url));
+    }
+  }
+  outLines.push("#EXT-X-ENDLIST");
+
+  const localM3u8Path = path.join(segDir, m3u8Filename);
+  await fs.promises.writeFile(localM3u8Path, outLines.join("\n"), "utf8");
+  return localM3u8Path;
+}
+
+/**
+ * Downloads an HLS stream directly into a valid MP4 container using a 16-worker parallel segment
+ * downloader and local zero-reencode FFmpeg `-c copy` muxing.
  */
 export async function downloadHlsToMp4(streamUrl, options = {}, outputPath) {
   const {
@@ -386,297 +499,105 @@ export async function downloadHlsToMp4(streamUrl, options = {}, outputPath) {
     lang = "",
     signal = null,
     onProgress = null,
-    timeoutMs = 600_000 // 10 minutes max for full episode
+    timeoutMs = 600_000
   } = options;
 
   const headers = {};
   if (referer) headers.Referer = referer;
 
-  // Step 1: Parse video + optional demuxed audio segments for the requested language
-  const { segments, audioSegments, selectedAudioLang } = await resolveHlsSegments(streamUrl, headers, isSettlar, signal, lang);
+  const { videoDetails, audioDetails, selectedAudioLang } = await resolveHlsSegments(streamUrl, headers, isSettlar, signal, lang);
   const effectiveAudioLang = normalizeAudioLangCode(selectedAudioLang || lang);
-  const totalSegments = segments.length;
 
-  const tempRawMp4 = outputPath.replace(/\.mp4$/i, "") + `.tmp_${Date.now()}.mp4`;
-  const tempVideoTs = outputPath.replace(/\.mp4$/i, "") + `.vtmp_${Date.now()}.ts`;
-  const tempAudioTs = outputPath.replace(/\.mp4$/i, "") + `.atmp_${Date.now()}.ts`;
+  const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const segDir = path.join(path.dirname(outputPath), `.seg_${stamp}`);
+  const tempRawMp4 = outputPath.replace(/\.mp4$/i, "") + `.tmp_${stamp}.mp4`;
+  await fs.promises.mkdir(segDir, { recursive: true });
 
-  if (audioSegments.length > 0) {
-    const cleanupDemuxTemps = () => {
-      for (const f of [tempRawMp4, tempVideoTs, tempAudioTs]) {
-        try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch {}
-      }
-    };
-    const timeoutController = new AbortController();
-    const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
-    const mergedSignal = signal && typeof AbortSignal.any === "function"
-      ? AbortSignal.any([signal, timeoutController.signal])
-      : signal || timeoutController.signal;
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
+  const mergedSignal = signal && typeof AbortSignal.any === "function"
+    ? AbortSignal.any([signal, timeoutController.signal])
+    : signal || timeoutController.signal;
 
-    try {
-      console.log(`[MediaProcessor] Downloading ${segments.length} video segments + ${audioSegments.length} audio segments (${effectiveAudioLang || "default"})...`);
-      await Promise.all([
-        downloadSegmentsToTsFile(segments, tempVideoTs, headers, isSettlar, mergedSignal, onProgress),
-        downloadSegmentsToTsFile(audioSegments, tempAudioTs, headers, isSettlar, mergedSignal, null),
-      ]);
-      console.log(`[MediaProcessor] Segment download complete; muxing MP4 with audio=${effectiveAudioLang || "default"}...`);
+  try {
+    console.log(`[MediaProcessor] 16-worker parallel fetch: ${videoDetails.mediaUrls.length} video + ${audioDetails?.mediaUrls.length || 0} audio (${effectiveAudioLang || "default"})...`);
 
-      const ffmpegArgs = [
-        "-y",
-        "-f", "mpegts", "-i", tempVideoTs,
-        "-f", "mpegts", "-i", tempAudioTs,
+    const downloadTasks = [
+      downloadPlaylistToLocalM3u8(videoDetails, "v", segDir, "video.m3u8", headers, isSettlar, mergedSignal, onProgress),
+    ];
+    if (audioDetails) {
+      downloadTasks.push(
+        downloadPlaylistToLocalM3u8(audioDetails, "a", segDir, "audio.m3u8", headers, isSettlar, mergedSignal, null)
+      );
+    }
+
+    await Promise.all(downloadTasks);
+
+    const ffmpegArgs = [
+      "-y",
+      "-allowed_extensions", "ALL",
+      "-protocol_whitelist", "file,crypto,data",
+      "-i", "video.m3u8",
+      ...(audioDetails ? [
+        "-allowed_extensions", "ALL",
+        "-protocol_whitelist", "file,crypto,data",
+        "-i", "audio.m3u8",
         "-map", "0:v:0",
         "-map", "1:a:0",
-        "-c", "copy",
+        "-shortest",
+      ] : [
+        "-map", "0:v:0",
+        "-map", "0:a:0?",
+      ]),
+      "-c", "copy",
+      ...(effectiveAudioLang && /^[a-z]{3}$/i.test(effectiveAudioLang) ? ["-metadata:s:a:0", `language=${effectiveAudioLang}`] : []),
+      "-movflags", "+faststart",
+      tempRawMp4,
+    ];
+
+    console.log(`[MediaProcessor] Muxing local playlists (-c copy) for audio=${effectiveAudioLang || "default"}...`);
+    await execFileAsync(FFMPEG_PATH, ffmpegArgs, { cwd: segDir, timeout: 120_000 });
+
+    const probe = await probeMedia(tempRawMp4);
+    if (!probe.isValid) {
+      throw new Error(`Generated MP4 failed validation: ${probe.error || "Missing streams or invalid container"}`);
+    }
+
+    if (!probe.isH264 || !probe.isAac) {
+      await execFileAsync(FFMPEG_PATH, [
+        "-y",
+        "-i", tempRawMp4,
+        "-c:v", "libx264",
+        "-preset", "fast",
+        "-crf", "22",
+        "-c:a", "aac",
+        "-b:a", "192k",
         ...(effectiveAudioLang && /^[a-z]{3}$/i.test(effectiveAudioLang) ? ["-metadata:s:a:0", `language=${effectiveAudioLang}`] : []),
         "-movflags", "+faststart",
-        "-shortest",
-        tempRawMp4,
-      ];
-      await execFileAsync(FFMPEG_PATH, ffmpegArgs, { timeout: 120_000 });
-
-      try { if (fs.existsSync(tempVideoTs)) fs.unlinkSync(tempVideoTs); } catch {}
-      try { if (fs.existsSync(tempAudioTs)) fs.unlinkSync(tempAudioTs); } catch {}
-
-      const probe = await probeMedia(tempRawMp4);
-      if (!probe.isValid) {
-        cleanupDemuxTemps();
-        throw new Error(`Generated MP4 failed validation: ${probe.error || "Missing streams or invalid container"}`);
-      }
-
-      if (!probe.isH264 || !probe.isAac) {
-        await execFileAsync(FFMPEG_PATH, [
-          "-y",
-          "-i", tempRawMp4,
-          "-c:v", "libx264",
-          "-preset", "fast",
-          "-crf", "22",
-          "-c:a", "aac",
-          "-b:a", "192k",
-          ...(effectiveAudioLang && /^[a-z]{3}$/i.test(effectiveAudioLang) ? ["-metadata:s:a:0", `language=${effectiveAudioLang}`] : []),
-          "-movflags", "+faststart",
-          outputPath,
-        ], { timeout: 300_000 });
-        try { if (fs.existsSync(tempRawMp4)) fs.unlinkSync(tempRawMp4); } catch {}
-      } else {
-        fs.renameSync(tempRawMp4, outputPath);
-      }
-
-      const finalProbe = await probeMedia(outputPath);
-      if (!finalProbe.isValid) {
-        try { fs.unlinkSync(outputPath); } catch {}
-        throw new Error("Final MP4 validation failed after processing");
-      }
-
-      clearTimeout(timer);
-      return {
-        success: true,
         outputPath,
-        probe: finalProbe,
-        audioLanguage: effectiveAudioLang,
-      };
-    } catch (err) {
-      clearTimeout(timer);
-      cleanupDemuxTemps();
-      throw err;
+      ], { timeout: 300_000 });
+      try { if (fs.existsSync(tempRawMp4)) fs.unlinkSync(tempRawMp4); } catch {}
+    } else {
+      fs.renameSync(tempRawMp4, outputPath);
     }
+
+    const finalProbe = await probeMedia(outputPath);
+    if (!finalProbe.isValid) {
+      try { fs.unlinkSync(outputPath); } catch {}
+      throw new Error("Final MP4 validation failed after processing");
+    }
+
+    return {
+      success: true,
+      outputPath,
+      probe: finalProbe,
+      audioLanguage: effectiveAudioLang,
+    };
+  } finally {
+    clearTimeout(timer);
+    try { fs.rmSync(segDir, { recursive: true, force: true }); } catch {}
+    try { if (fs.existsSync(tempRawMp4)) fs.unlinkSync(tempRawMp4); } catch {}
   }
-
-  return new Promise(async (resolve, reject) => {
-    let isAborted = false;
-    let completed = false;
-    let ffmpegExited = false;
-    let ffmpegExitCode = null;
-
-    const cleanupTemp = () => {
-      try {
-        if (fs.existsSync(tempRawMp4)) fs.unlinkSync(tempRawMp4);
-      } catch { }
-    };
-
-    const abortHandler = () => {
-      isAborted = true;
-      try { ffmpeg.kill("SIGKILL"); } catch { }
-      cleanupTemp();
-      reject(new Error("Download aborted by user or timeout"));
-    };
-
-    if (signal) {
-      signal.addEventListener("abort", abortHandler, { once: true });
-    }
-
-    const timer = setTimeout(() => {
-      if (!completed) {
-        abortHandler();
-      }
-    }, timeoutMs);
-
-    // Spawn FFmpeg to remux MPEG-TS pipe to MP4 with faststart
-    const ffmpeg = spawn(FFMPEG_PATH, [
-      "-y",
-      "-f", "mpegts",
-      "-i", "pipe:0",
-      "-map", "0:v:0",
-      "-map", "0:a:0?",
-      "-c", "copy",
-      "-movflags", "+faststart",
-      tempRawMp4
-    ]);
-
-    ffmpeg.stdin.on("error", (err) => {
-      if (!isAborted && !ffmpegExited) {
-        console.warn("FFmpeg stdin error:", err.message);
-      }
-    });
-
-    ffmpeg.on("close", (code) => {
-      ffmpegExited = true;
-      ffmpegExitCode = code;
-    });
-
-    try {
-      // Concurrently download segments and write in strict sequence
-      const CONCURRENCY = 6;
-      let currentIndex = 0;
-      let downloadedCount = 0;
-
-      // Buffer of downloaded segments by index
-      const bufferMap = new Map();
-
-      async function worker() {
-        while (currentIndex < segments.length && !isAborted) {
-          // Keep buffer window bounded to avoid memory pressure
-          while (bufferMap.size >= 16 && !isAborted) {
-            await new Promise((r) => setTimeout(r, 30));
-          }
-          if (isAborted || currentIndex >= segments.length) break;
-
-          const index = currentIndex++;
-          const segUrl = segments[index];
-
-          let attempt = 0;
-          let buf = null;
-          while (attempt < 3 && !buf && !isAborted) {
-            attempt++;
-            try {
-              const res = await fetchStreamAsset(segUrl, headers, isSettlar, signal);
-              if (res.ok) {
-                const ab = await res.arrayBuffer();
-                buf = Buffer.from(ab);
-              }
-            } catch (err) {
-              if (attempt >= 3) {
-                console.warn(`Segment ${index} failed after 3 attempts:`, err.message);
-              }
-            }
-          }
-
-          if (isAborted) break;
-          bufferMap.set(index, buf || Buffer.alloc(0));
-        }
-      }
-
-      // Start workers
-      const workers = Array.from({ length: Math.min(CONCURRENCY, segments.length) }, () => worker());
-
-      // Writer loop: writes to FFmpeg stdin in sequential order
-      for (let writeIndex = 0; writeIndex < segments.length; writeIndex++) {
-        if (isAborted) break;
-
-        // Wait until bufferMap has this index
-        while (!bufferMap.has(writeIndex) && !isAborted) {
-          await new Promise((r) => setTimeout(r, 20));
-        }
-        if (isAborted) break;
-
-        const chunk = bufferMap.get(writeIndex);
-        bufferMap.delete(writeIndex);
-
-        if (chunk && chunk.length > 0 && !ffmpeg.stdin.destroyed) {
-          const ok = ffmpeg.stdin.write(chunk);
-          if (!ok) {
-            await Promise.race([
-              new Promise((r) => ffmpeg.stdin.once("drain", r)),
-              new Promise((r) => setTimeout(r, 25))
-            ]);
-          }
-        }
-
-        downloadedCount++;
-        if (onProgress && (downloadedCount % 10 === 0 || downloadedCount === totalSegments)) {
-          onProgress({
-            current: downloadedCount,
-            total: totalSegments,
-            percent: Math.round((downloadedCount / totalSegments) * 100)
-          });
-        }
-      }
-
-      await Promise.all(workers);
-      if (isAborted) return;
-
-      // Close FFmpeg input stream
-      ffmpeg.stdin.end();
-
-      // Wait for FFmpeg process to complete
-      while (!ffmpegExited) {
-        await new Promise((r) => setTimeout(r, 50));
-      }
-
-      clearTimeout(timer);
-      if (signal) signal.removeEventListener("abort", abortHandler);
-
-      if (ffmpegExitCode !== 0) {
-        cleanupTemp();
-        return reject(new Error(`FFmpeg exited with error code ${ffmpegExitCode}`));
-      }
-
-      // Step 2: Validate the generated MP4 file with FFprobe
-      const probe = await probeMedia(tempRawMp4);
-      if (!probe.isValid) {
-        cleanupTemp();
-        return reject(new Error(`Generated MP4 failed validation: ${probe.error || "Missing streams or invalid container"}`));
-      }
-
-      // Step 3: Check codec compatibility. If video is not H.264 or audio is not AAC, transcode!
-      if (!probe.isH264 || !probe.isAac) {
-        console.log(`Transcoding non-standard codecs (${probe.video?.codec}/${probe.audio?.codec}) to H.264/AAC for universal compatibility...`);
-        await execFileAsync(FFMPEG_PATH, [
-          "-y",
-          "-i", tempRawMp4,
-          "-c:v", "libx264",
-          "-preset", "fast",
-          "-crf", "22",
-          "-c:a", "aac",
-          "-b:a", "192k",
-          "-movflags", "+faststart",
-          outputPath
-        ], { timeout: 300_000 });
-        cleanupTemp();
-      } else {
-        // Move to destination
-        fs.renameSync(tempRawMp4, outputPath);
-      }
-
-      // Final FFprobe verification on output
-      const finalProbe = await probeMedia(outputPath);
-      if (!finalProbe.isValid) {
-        try { fs.unlinkSync(outputPath); } catch { }
-        return reject(new Error("Final MP4 validation failed after processing"));
-      }
-
-      completed = true;
-      resolve({
-        success: true,
-        outputPath,
-        probe: finalProbe
-      });
-    } catch (err) {
-      clearTimeout(timer);
-      cleanupTemp();
-      reject(err);
-    }
-  });
 }
 
 /**
