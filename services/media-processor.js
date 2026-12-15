@@ -14,6 +14,20 @@ const execFileAsync = promisify(execFile);
 export const FFMPEG_PATH = process.env.FFMPEG_PATH || ffmpegStatic || ffmpegInstaller?.path || "ffmpeg";
 export const FFPROBE_PATH = process.env.FFPROBE_PATH || ffprobeInstaller?.path || "ffprobe";
 
+async function runFfmpeg(args, opts = {}) {
+  try {
+    return await execFileAsync(FFMPEG_PATH, args, { maxBuffer: 4 * 1024 * 1024, ...opts });
+  } catch (err) {
+    const stderrTail = String(err.stderr || "").slice(-1000).trim();
+    const stdoutTail = String(err.stdout || "").slice(-500).trim();
+    const metaParts = [];
+    if (err.code !== undefined && err.code !== null) metaParts.push(`code=${err.code}`);
+    if (err.signal) metaParts.push(`signal=${err.signal}`);
+    const meta = metaParts.join(", ") || "unknown exit";
+    throw new Error(`FFmpeg failed (${meta}): ${stderrTail || stdoutTail || err.message}`);
+  }
+}
+
 const DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
 
 /**
@@ -256,26 +270,101 @@ function unwrapDirectCdnTarget(url, defaultHeaders = {}) {
   return { targetUrl, parsed, headers: derivedHeaders };
 }
 
-function stripFakePngPrefix(buf) {
-  if (buf.length < 380) return buf;
-  if (buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) return buf;
-  const limit = Math.min(buf.length - 376, 8192);
-  for (let start = 4; start < limit; start++) {
-    if (buf[start] === 0x47 && buf[start + 188] === 0x47 && buf[start + 376] === 0x47) {
-      return buf.subarray(start);
+function isHtmlOrJsonPayload(buf) {
+  if (!buf || !buf.length) return false;
+  const sample = buf.subarray(0, Math.min(buf.length, 256)).toString("utf8").replace(/^\uFEFF/, "").trimStart().toLowerCase();
+  return (
+    sample.startsWith("<html")
+    || sample.startsWith("<!doctype")
+    || sample.startsWith("<?xml")
+    || sample.startsWith("<head")
+    || sample.startsWith("{")
+    || sample.startsWith("[")
+  );
+}
+
+function hasIsoBmffBox(buf, offset = 0) {
+  if (buf.length < offset + 8) return false;
+  const box = buf.subarray(offset + 4, offset + 8).toString("ascii");
+  return box === "ftyp" || box === "moof" || box === "styp" || box === "sidx" || box === "emsg" || box === "moov" || box === "mdat";
+}
+
+function isFakeImageWrapper(buf) {
+  if (buf.length < 16) return false;
+  return (
+    (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) // PNG
+    || (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) // GIF
+    || (buf[0] === 0x42 && buf[1] === 0x4d) // BMP
+    || (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) // JPEG
+    || (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46) // RIFF/WEBP
+  );
+}
+
+function stripAndValidateSegment(rawBuf, kind = "seg", hasEncryptionKey = false) {
+  const buf = Buffer.isBuffer(rawBuf) ? rawBuf : Buffer.from(rawBuf);
+  if (buf.length === 0) return { valid: false, reason: "empty segment buffer (0 bytes)" };
+  if (isHtmlOrJsonPayload(buf)) {
+    const snippet = buf.subarray(0, 120).toString("utf8").replace(/\s+/g, " ").trim();
+    return { valid: false, reason: `received HTML/JSON instead of media: ${snippet}` };
+  }
+
+  if (kind === "key") {
+    return buf.length >= 16 ? { valid: true, buffer: buf } : { valid: false, reason: `invalid key length (${buf.length} bytes)` };
+  }
+
+  const scanMax = isFakeImageWrapper(buf) ? Math.min(buf.length - 4, 8192) : Math.min(buf.length - 4, 512);
+
+  if (kind === "map") {
+    for (let off = 0; off <= scanMax; off++) {
+      if (hasIsoBmffBox(buf, off)) {
+        return { valid: true, buffer: off === 0 ? buf : buf.subarray(off) };
+      }
+    }
+    return { valid: false, reason: "invalid fMP4 init segment (missing ftyp/moov box)" };
+  }
+
+  if (hasEncryptionKey) {
+    return buf.length >= 16
+      ? { valid: true, buffer: buf }
+      : { valid: false, reason: `encrypted segment too short (${buf.length} bytes)` };
+  }
+
+  if (buf.length < 188) {
+    // Allow valid small fMP4 fragments if >= 16 bytes with ISO-BMFF box
+    if (buf.length >= 16 && hasIsoBmffBox(buf, 0)) {
+      return { valid: true, buffer: buf };
+    }
+    return { valid: false, reason: `segment shorter than 188 bytes (${buf.length} bytes)` };
+  }
+
+  // Scan up to 512 bytes (or 8192 for fake image wrappers) for MPEG-TS sync byte 0x47
+  for (let start = 0; start <= scanMax; start++) {
+    if (buf[start] === 0x47) {
+      const hasSecondSync = (start + 188 < buf.length) ? buf[start + 188] === 0x47 : true;
+      const hasThirdSync = (start + 376 < buf.length) ? buf[start + 376] === 0x47 : true;
+      if (hasSecondSync && hasThirdSync) {
+        return { valid: true, buffer: start === 0 ? buf : buf.subarray(start) };
+      }
+    }
+    if (hasIsoBmffBox(buf, start)) {
+      return { valid: true, buffer: start === 0 ? buf : buf.subarray(start) };
     }
   }
-  return buf;
+
+  return {
+    valid: false,
+    reason: `missing MPEG-TS 0x47 sync byte or ISO-BMFF header (first bytes: ${buf.subarray(0, 8).toString("hex")})`,
+  };
 }
 
 /**
  * Fetch helper using persistent undici keep-alive connections for standard CDNs
  * and wreqFetch Chrome TLS impersonation for Settlar/Cloudflare streams.
  */
-async function fetchStreamAsset(url, headers = {}, isSettlar = false, signal = null, timeoutMs = 6000) {
+async function fetchStreamAsset(url, headers = {}, isSettlar = false, signal = null, timeoutMs = 8000, forceWreq = false) {
   await initHttpKeepAlive();
   const { targetUrl, parsed, headers: unwrappedHeaders } = unwrapDirectCdnTarget(url, headers);
-  const needsWreq = isSettlar || parsed.hostname.includes("settlar.io") || parsed.hostname.includes("anipm");
+  const needsWreq = forceWreq || isSettlar || parsed.hostname.includes("settlar.io") || parsed.hostname.includes("anipm");
   const isAsCdn = /^as-cdn\d*\.[a-z0-9-]+$/i.test(parsed.hostname);
   const isGoogle = /(?:^|\.)(?:googleusercontent\.com|googleapis\.com)$/i.test(parsed.hostname);
 
@@ -300,7 +389,7 @@ async function fetchStreamAsset(url, headers = {}, isSettlar = false, signal = n
       signal,
       headers: {
         ...reqHeaders,
-        Origin: origin,
+        ...(isAsCdn ? { Origin: "https://ravok.buzz" } : { Origin: origin }),
       }
     });
   }
@@ -414,51 +503,57 @@ export async function resolveHlsSegments(streamUrl, headers = {}, isSettlar = fa
   };
 }
 
-const SEGMENT_CONCURRENCY = 16;
+const SEGMENT_CONCURRENCY = 6;
 
-async function fetchBufferWithFastRetries(url, headers, isSettlar, signal, retries = 2) {
+async function fetchValidatedSegment(url, headers, isSettlar, signal, { kind = "seg", hasEncryptionKey = false, retries = 3 } = {}) {
+  let lastReason = "unknown error";
   for (let attempt = 0; attempt <= retries; attempt++) {
     if (signal?.aborted) throw new Error("Download aborted");
+    // Escalate to Chrome TLS impersonation (wreqFetch) on retry >= 1 if CDN returned HTML/403/invalid bytes
+    const useWreq = isSettlar || attempt >= 1;
     try {
-      const res = await fetchStreamAsset(url, headers, isSettlar, signal, 6000);
-      if (res.ok) {
-        return stripFakePngPrefix(Buffer.from(await res.arrayBuffer()));
+      const res = await fetchStreamAsset(url, headers, isSettlar, signal, 8000, useWreq);
+      if (!res.ok) {
+        lastReason = `HTTP ${res.status}`;
+        continue;
       }
-      if (res.status < 500 && attempt >= retries) return Buffer.alloc(0);
+      const rawBuf = Buffer.from(await res.arrayBuffer());
+      const check = stripAndValidateSegment(rawBuf, kind, hasEncryptionKey);
+      if (check.valid) return check.buffer;
+      lastReason = check.reason;
     } catch (err) {
       if (signal?.aborted) throw err;
-      if (attempt >= retries) {
-        console.warn(`Segment failed after ${retries + 1} attempts (${url.slice(0, 70)}):`, err.message);
-      }
+      lastReason = err.message;
     }
   }
-  return Buffer.alloc(0);
+  throw new Error(`Invalid segment payload for ${url.slice(0, 90)}: ${lastReason}`);
 }
 
 /**
- * Downloads all playlist segments + key/init resources using a 16-worker bounded pool directly to
- * disk, and writes a local FFmpeg-ready `.m3u8` referencing local segment filenames.
+ * Downloads all playlist segments + key/init resources using a 6-worker bounded pool directly to
+ * disk without retaining buffers in V8 memory, and writes a local FFmpeg-ready `.m3u8`.
  */
 async function downloadPlaylistToLocalM3u8(details, prefix, segDir, m3u8Filename, headers, isSettlar, signal, onProgress = null) {
   const jobs = [];
   const segFilenames = new Map();
   const keyFilenames = new Map();
   const mapFilenames = new Map();
+  const hasEncryptionKey = details.entries.some((e) => e.kind === "key" && e.uri);
 
   let segCounter = 0;
   for (const entry of details.entries) {
     if (entry.kind === "key" && entry.uri && !keyFilenames.has(entry.uri)) {
       const fname = `${prefix}_key_${entry.keyIdx}.bin`;
       keyFilenames.set(entry.uri, fname);
-      jobs.push({ url: entry.uri, filePath: path.join(segDir, fname) });
+      jobs.push({ kind: "key", url: entry.uri, filePath: path.join(segDir, fname) });
     } else if (entry.kind === "map" && entry.uri && !mapFilenames.has(entry.uri)) {
       const fname = `${prefix}_init_${entry.mapIdx}.mp4`;
       mapFilenames.set(entry.uri, fname);
-      jobs.push({ url: entry.uri, filePath: path.join(segDir, fname) });
+      jobs.push({ kind: "map", url: entry.uri, filePath: path.join(segDir, fname) });
     } else if (entry.kind === "seg") {
       const fname = `${prefix}_${String(segCounter++).padStart(5, "0")}.ts`;
       segFilenames.set(entry.url, fname);
-      jobs.push({ url: entry.url, filePath: path.join(segDir, fname) });
+      jobs.push({ kind: "seg", url: entry.url, filePath: path.join(segDir, fname) });
     }
   }
 
@@ -468,12 +563,18 @@ async function downloadPlaylistToLocalM3u8(details, prefix, segDir, m3u8Filename
 
   async function worker() {
     while (nextIdx < total && !signal?.aborted) {
-      const job = jobs[nextIdx++];
-      const buf = await fetchBufferWithFastRetries(job.url, headers, isSettlar, signal, 2);
+      const job = jobs[nextIdx];
+      jobs[nextIdx] = null; // Release job object ref promptly for GC
+      nextIdx++;
+      const buf = await fetchValidatedSegment(job.url, headers, isSettlar, signal, {
+        kind: job.kind,
+        hasEncryptionKey,
+        retries: 3,
+      });
       if (signal?.aborted) throw new Error("Download aborted");
       await fs.promises.writeFile(job.filePath, buf);
       completed++;
-      if (onProgress && (completed % 25 === 0 || completed === total)) {
+      if (onProgress && (completed % 20 === 0 || completed === total)) {
         onProgress({ current: completed, total, percent: Math.round((completed / total) * 100) });
       }
     }
@@ -525,7 +626,7 @@ export async function downloadHlsToMp4(streamUrl, options = {}, outputPath) {
   const headers = {};
   if (referer) headers.Referer = referer;
 
-  const { videoDetails, audioDetails, selectedAudioLang } = await resolveHlsSegments(streamUrl, headers, isSettlar, signal, lang, quality);
+  let { videoDetails, audioDetails, selectedAudioLang } = await resolveHlsSegments(streamUrl, headers, isSettlar, signal, lang, quality);
   const effectiveAudioLang = normalizeAudioLangCode(selectedAudioLang || lang);
 
   const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -540,25 +641,25 @@ export async function downloadHlsToMp4(streamUrl, options = {}, outputPath) {
     : signal || timeoutController.signal;
 
   try {
-    console.log(`[MediaProcessor] 16-worker parallel fetch: ${videoDetails.mediaUrls.length} video + ${audioDetails?.mediaUrls.length || 0} audio (${effectiveAudioLang || "default"})...`);
+    const hasAudioTrack = Boolean(audioDetails);
+    console.log(`[MediaProcessor] 6-worker parallel fetch: ${videoDetails.mediaUrls.length} video + ${audioDetails?.mediaUrls.length || 0} audio (${effectiveAudioLang || "default"})...`);
 
-    const downloadTasks = [
-      downloadPlaylistToLocalM3u8(videoDetails, "v", segDir, "video.m3u8", headers, isSettlar, mergedSignal, onProgress),
-    ];
+    await downloadPlaylistToLocalM3u8(videoDetails, "v", segDir, "video.m3u8", headers, isSettlar, mergedSignal, onProgress);
+    videoDetails = null;
     if (audioDetails) {
-      downloadTasks.push(
-        downloadPlaylistToLocalM3u8(audioDetails, "a", segDir, "audio.m3u8", headers, isSettlar, mergedSignal, null)
-      );
+      await downloadPlaylistToLocalM3u8(audioDetails, "a", segDir, "audio.m3u8", headers, isSettlar, mergedSignal, null);
+      audioDetails = null;
     }
 
-    await Promise.all(downloadTasks);
-
     const ffmpegArgs = [
+      "-hide_banner",
+      "-loglevel", "error",
       "-y",
+      "-threads", "1",
       "-allowed_extensions", "ALL",
       "-protocol_whitelist", "file,crypto,data",
       "-i", "video.m3u8",
-      ...(audioDetails ? [
+      ...(hasAudioTrack ? [
         "-allowed_extensions", "ALL",
         "-protocol_whitelist", "file,crypto,data",
         "-i", "audio.m3u8",
@@ -575,8 +676,8 @@ export async function downloadHlsToMp4(streamUrl, options = {}, outputPath) {
       tempRawMp4,
     ];
 
-    console.log(`[MediaProcessor] Muxing local playlists (-c copy) for audio=${effectiveAudioLang || "default"}...`);
-    await execFileAsync(FFMPEG_PATH, ffmpegArgs, { cwd: segDir, timeout: 120_000 });
+    console.log(`[MediaProcessor] Muxing local playlists (-c copy, -threads 1) for audio=${effectiveAudioLang || "default"}...`);
+    await runFfmpeg(ffmpegArgs, { cwd: segDir, timeout: 120_000 });
 
     const probe = await probeMedia(tempRawMp4);
     if (!probe.isValid) {
@@ -584,8 +685,11 @@ export async function downloadHlsToMp4(streamUrl, options = {}, outputPath) {
     }
 
     if (!probe.isH264 || !probe.isAac) {
-      await execFileAsync(FFMPEG_PATH, [
+      await runFfmpeg([
+        "-hide_banner",
+        "-loglevel", "error",
         "-y",
+        "-threads", "1",
         "-i", tempRawMp4,
         "-c:v", "libx264",
         "-preset", "fast",
@@ -669,15 +773,18 @@ export async function downloadDirectMp4(streamUrl, options = {}, outputPath) {
     }
 
     // Remux with faststart to ensure instant playback in browsers and mobile
-    await execFileAsync(FFMPEG_PATH, [
+    await runFfmpeg([
+      "-hide_banner",
+      "-loglevel", "error",
       "-y",
+      "-threads", "1",
       "-i", tempPath,
       "-map", "0:v:0",
       "-map", "0:a:0?",
       "-c", "copy",
       "-movflags", "+faststart",
       outputPath
-    ]);
+    ], { timeout: 120_000 });
 
     try { fs.unlinkSync(tempPath); } catch { }
 

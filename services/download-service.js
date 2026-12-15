@@ -1,6 +1,6 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { dedupeInflight, withTimeout } from "../core/http.js";
 import { downloadHlsToMp4, downloadDirectMp4, probeMedia } from "./media-processor.js";
 import { discoverSubtitles, downloadSubtitleTrack, muxSubtitlesIntoMp4 } from "./subtitle-service.js";
@@ -9,7 +9,8 @@ import { getEpisodes as getAnimesaltEpisodes } from "../providers/animesalt.js";
 
 const downloadInflight = new Map();
 const downloadJobs = new Map();
-const TEMP_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour
+const TEMP_MAX_AGE_MS = 30 * 60 * 1000; // 30 minutes
+const MAX_CACHED_MP4_FILES = 1; // Keep at most 1 finished MP4 in /tmp to fit 512MB Railway containers
 
 function normalizeQuality(raw) {
   const q = String(raw || "720p").trim().toLowerCase();
@@ -43,25 +44,52 @@ function findValidatedCachedMp4(cacheKey) {
   }
 }
 
-function pruneOldTempDownloads() {
+function pruneOldTempDownloads(maxKeep = MAX_CACHED_MP4_FILES, keepFilePath = "") {
   try {
     const cutoff = Date.now() - TEMP_MAX_AGE_MS;
+    const completedMp4s = [];
+    const activeFiles = new Set();
+    if (keepFilePath) activeFiles.add(path.resolve(keepFilePath));
+    for (const job of downloadJobs.values()) {
+      if (job.status === "pending" && job.startedAt > cutoff) continue;
+    }
+
     for (const entry of fs.readdirSync(DOWNLOAD_TEMP_DIR)) {
       const fullPath = path.join(DOWNLOAD_TEMP_DIR, entry);
       try {
-        if (fs.statSync(fullPath).mtimeMs < cutoff) {
-          fs.rmSync(fullPath, { recursive: true, force: true });
+        const stat = fs.statSync(fullPath);
+        const resolved = path.resolve(fullPath);
+        if (stat.isDirectory()) {
+          if (stat.mtimeMs < cutoff) fs.rmSync(fullPath, { recursive: true, force: true });
+          continue;
+        }
+        if (entry.includes(".tmp_") || !entry.endsWith(".mp4")) {
+          if (stat.mtimeMs < cutoff) fs.rmSync(fullPath, { force: true });
+          continue;
+        }
+        if (!activeFiles.has(resolved)) {
+          completedMp4s.push({ fullPath: resolved, mtimeMs: stat.mtimeMs });
+        }
+      } catch {}
+    }
+
+    completedMp4s.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const evictList = completedMp4s.slice(Math.max(0, maxKeep));
+    for (const item of evictList) {
+      try {
+        fs.unlinkSync(item.fullPath);
+        for (const [k, job] of downloadJobs.entries()) {
+          if (job.result?.filePath && path.resolve(job.result.filePath) === item.fullPath) {
+            downloadJobs.delete(k);
+          }
         }
       } catch {}
     }
   } catch {}
 }
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-// Storage directory for temporary downloaded MP4s
-export const DOWNLOAD_TEMP_DIR = path.resolve(__dirname, "../temp/downloads");
+// Storage directory for temporary downloaded MP4s using OS /tmp for Railway 512MB container safety
+export const DOWNLOAD_TEMP_DIR = path.join(os.tmpdir(), "7anime-downloads");
 if (!fs.existsSync(DOWNLOAD_TEMP_DIR)) {
   fs.mkdirSync(DOWNLOAD_TEMP_DIR, { recursive: true });
 }
@@ -298,6 +326,7 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
 
         const media = stream.animeTitle ? null : await getMedia(anilistId).catch(() => null);
         const animeTitle = stream.animeTitle || media?.title?.english || media?.title?.romaji || "";
+        pruneOldTempDownloads(0, targetFile);
         console.log(`[DownloadService] Successfully produced valid MP4 using provider: ${provider}! (Duration: ${result.probe.duration}s, Codecs: ${result.probe.video?.codec}/${result.probe.audio?.codec}, Subtitles: ${result.probe.subtitles?.length || 0})`);
         return {
           filePath: targetFile,
