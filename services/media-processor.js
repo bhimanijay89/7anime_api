@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import ffmpegStatic from "ffmpeg-static";
 import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
 import ffprobeInstaller from "@ffprobe-installer/ffprobe";
 import { initHttpKeepAlive } from "../core/http.js";
@@ -9,9 +10,9 @@ import { wreqFetch } from "../core/wreq.js";
 
 const execFileAsync = promisify(execFile);
 
-// Resolve binary paths
-export const FFMPEG_PATH = ffmpegInstaller?.path || "ffmpeg";
-export const FFPROBE_PATH = ffprobeInstaller?.path || "ffprobe";
+// Resolve binary paths (Railway system ffmpeg via nixpacks / FFMPEG_PATH env / ffmpeg-static / @ffmpeg-installer)
+export const FFMPEG_PATH = process.env.FFMPEG_PATH || ffmpegStatic || ffmpegInstaller?.path || "ffmpeg";
+export const FFPROBE_PATH = process.env.FFPROBE_PATH || ffprobeInstaller?.path || "ffprobe";
 
 const DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
 
@@ -315,10 +316,48 @@ async function fetchStreamAsset(url, headers = {}, isSettlar = false, signal = n
   });
 }
 
+function selectVideoVariant(lines, requestedQuality = "720p") {
+  const variants = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line.startsWith("#EXT-X-STREAM-INF")) continue;
+    const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
+    const bw = bwMatch ? parseInt(bwMatch[1], 10) : 0;
+    const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
+    const height = resMatch ? parseInt(resMatch[2], 10) : 0;
+    const nextLine = lines[i + 1]?.trim();
+    if (nextLine && !nextLine.startsWith("#")) {
+      variants.push({ uri: nextLine, height, bw });
+    }
+  }
+  if (!variants.length) return null;
+
+  const q = String(requestedQuality || "720p").trim().toLowerCase();
+  const targetMatch = q.match(/(\d{3,4})p/);
+  const targetHeight = targetMatch ? parseInt(targetMatch[1], 10) : (q === "1080" || q === "highest" || q === "best" ? 1080 : 720);
+
+  if (q === "highest" || q === "best" || targetHeight >= 1080) {
+    variants.sort((a, b) => (b.height - a.height) || (b.bw - a.bw));
+    return variants[0].uri;
+  }
+
+  // Prefer the closest height <= targetHeight (e.g. 720p default for fast Railway downloads), otherwise lowest height > 0
+  const withinTarget = variants.filter((v) => v.height > 0 && v.height <= targetHeight);
+  if (withinTarget.length) {
+    withinTarget.sort((a, b) => (b.height - a.height) || (b.bw - a.bw));
+    return withinTarget[0].uri;
+  }
+  const withHeight = variants.filter((v) => v.height > 0).sort((a, b) => (a.height - b.height) || (b.bw - a.bw));
+  if (withHeight.length) return withHeight[0].uri;
+
+  variants.sort((a, b) => b.bw - a.bw);
+  return variants[0].uri;
+}
+
 /**
  * Resolves an HLS URL (Master or Media playlist) to parsed video and optional demuxed audio playlists.
  */
-export async function resolveHlsSegments(streamUrl, headers = {}, isSettlar = false, signal = null, requestedLang = "") {
+export async function resolveHlsSegments(streamUrl, headers = {}, isSettlar = false, signal = null, requestedLang = "", requestedQuality = "720p") {
   const masterRes = await fetchStreamAsset(streamUrl, headers, isSettlar, signal, 10000);
   if (!masterRes.ok) {
     throw new Error(`Failed to fetch HLS playlist HTTP ${masterRes.status}: ${streamUrl}`);
@@ -342,27 +381,7 @@ export async function resolveHlsSegments(streamUrl, headers = {}, isSettlar = fa
     selectedAudioLang = chosenAudio?.langCode || normalizeAudioLangCode(effectiveLang);
 
     const lines = text.split(/\r?\n/);
-    let bestVariant = null;
-    let maxBandwidth = -1;
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (line.startsWith("#EXT-X-STREAM-INF")) {
-        const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
-        const bw = bwMatch ? parseInt(bwMatch[1], 10) : 0;
-        const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
-        const height = resMatch ? parseInt(resMatch[2], 10) : 0;
-
-        const nextLine = lines[i + 1]?.trim();
-        if (nextLine && !nextLine.startsWith("#")) {
-          const score = (height === 1080 ? 10_000_000 : height * 1000) + bw;
-          if (score > maxBandwidth) {
-            maxBandwidth = score;
-            bestVariant = nextLine;
-          }
-        }
-      }
-    }
+    const bestVariant = selectVideoVariant(lines, requestedQuality);
 
     const [variantRes, audioRes] = await Promise.all([
       bestVariant ? fetchStreamAsset(new URL(bestVariant, streamUrl).href, headers, isSettlar, signal, 10000) : Promise.resolve(null),
@@ -497,6 +516,7 @@ export async function downloadHlsToMp4(streamUrl, options = {}, outputPath) {
     referer = "",
     isSettlar = false,
     lang = "",
+    quality = "720p",
     signal = null,
     onProgress = null,
     timeoutMs = 600_000
@@ -505,7 +525,7 @@ export async function downloadHlsToMp4(streamUrl, options = {}, outputPath) {
   const headers = {};
   if (referer) headers.Referer = referer;
 
-  const { videoDetails, audioDetails, selectedAudioLang } = await resolveHlsSegments(streamUrl, headers, isSettlar, signal, lang);
+  const { videoDetails, audioDetails, selectedAudioLang } = await resolveHlsSegments(streamUrl, headers, isSettlar, signal, lang, quality);
   const effectiveAudioLang = normalizeAudioLangCode(selectedAudioLang || lang);
 
   const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;

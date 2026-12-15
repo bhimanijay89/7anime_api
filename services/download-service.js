@@ -8,7 +8,40 @@ import { getMedia } from "../core/anilist.js";
 import { getEpisodes as getAnimesaltEpisodes } from "../providers/animesalt.js";
 
 const downloadInflight = new Map();
+const downloadJobs = new Map();
 const TEMP_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour
+
+function normalizeQuality(raw) {
+  const q = String(raw || "720p").trim().toLowerCase();
+  if (!q || q === "auto" || q === "default") return "720p";
+  return q;
+}
+
+export function formatDownloadFilename(result, fallbackId, episode, requestedLang = "", customFilename = "") {
+  const resolvedLang = (result?.lang || requestedLang || "").toUpperCase();
+  const resHeight = result?.probe?.video?.height ? `${result.probe.video.height}p` : normalizeQuality(result?.quality);
+  const defaultName = result?.animeTitle
+    ? `${result.animeTitle}-EP${episode}${resolvedLang ? `-${resolvedLang}` : ""}-${resHeight}`
+    : `anime_${fallbackId}-EP${episode}${resolvedLang ? `-${resolvedLang}` : ""}-${resHeight}`;
+  const cleanBase = (customFilename || defaultName)
+    .replace(/[^a-zA-Z0-9_\-.]/g, "_")
+    .replace(/\.mp4$/i, "");
+  return `${cleanBase}.mp4`;
+}
+
+function buildJobKey(anilistId, episode, audio, preferredProvider, lang, quality) {
+  const normalizedLang = String(lang || (preferredProvider === "animesalt" ? "hin" : "")).trim().toLowerCase();
+  const normalizedQuality = normalizeQuality(quality);
+  return `ep_${anilistId}_${episode}_${audio}${preferredProvider ? `_${preferredProvider}` : ""}${normalizedLang ? `_${normalizedLang}` : ""}_${normalizedQuality}`;
+}
+
+function findValidatedCachedMp4(cacheKey) {
+  try {
+    return fs.readdirSync(DOWNLOAD_TEMP_DIR).filter((f) => f.startsWith(`${cacheKey}_`) && f.endsWith(".mp4"));
+  } catch {
+    return [];
+  }
+}
 
 function pruneOldTempDownloads() {
   try {
@@ -122,12 +155,14 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
   const {
     preferredProvider = null,
     lang = "",
+    quality = "720p",
     signal = null,
     baseUrl = "http://localhost:4000",
     onProgress = null
   } = options;
 
   const normalizedLang = String(lang || (preferredProvider === "animesalt" ? "hin" : "")).trim().toLowerCase();
+  const normalizedQuality = normalizeQuality(quality);
   const multiLangProviders = ["animesalt", "nxsha"];
   // When a specific dubbed/regional language (e.g. hin, tam, tel) is requested, avoid falling back to jpn-only providers
   const providersToTry = (normalizedLang && normalizedLang !== "jpn" && normalizedLang !== "eng")
@@ -139,12 +174,12 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
       : [...PROVIDER_PRIORITY];
 
   const errors = [];
-  const cacheKey = `ep_${anilistId}_${episode}_${audio}${preferredProvider ? `_${preferredProvider}` : ""}${normalizedLang ? `_${normalizedLang}` : ""}`;
+  const cacheKey = buildJobKey(anilistId, episode, audio, preferredProvider, normalizedLang, normalizedQuality);
 
   pruneOldTempDownloads();
 
   if (!options.fresh) {
-    const existingFiles = fs.readdirSync(DOWNLOAD_TEMP_DIR).filter((f) => f.startsWith(`${cacheKey}_`) && f.endsWith(".mp4"));
+    const existingFiles = findValidatedCachedMp4(cacheKey);
     for (const existing of existingFiles) {
       const fullPath = path.join(DOWNLOAD_TEMP_DIR, existing);
       const probe = await probeMedia(fullPath);
@@ -160,6 +195,7 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
             filePath: fullPath,
             provider: preferredProvider || existing.split("_")[4] || "cached",
             lang: normalizedLang,
+            quality: normalizedQuality,
             animeTitle,
             probe,
             cached: true
@@ -201,6 +237,7 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
           referer: stream.referer,
           isSettlar: stream.isSettlar,
           lang: stream.lang || normalizedLang,
+          quality: normalizedQuality,
           signal,
           onProgress
         }, targetFile);
@@ -266,6 +303,7 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
           filePath: targetFile,
           provider,
           lang: stream.lang || normalizedLang,
+          quality: normalizedQuality,
           animeTitle,
           probe: result.probe,
           cached: false
@@ -283,6 +321,157 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
   }
 
   throw new Error(`All eligible providers failed to generate a valid MP4: ${JSON.stringify(errors)}`);
+  });
+}
+
+/**
+ * Starts or polls an asynchronous episode MP4 job so reverse proxies (Railway 60s edge limit)
+ * never time out while segments download & mux.
+ */
+export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", options = {}) {
+  const { preferredProvider = null, lang = "", quality = "720p", fresh = false } = options;
+  const normalizedLang = String(lang || (preferredProvider === "animesalt" ? "hin" : "")).trim().toLowerCase();
+  const normalizedQuality = normalizeQuality(quality);
+  const jobKey = buildJobKey(anilistId, episode, audio, preferredProvider, normalizedLang, normalizedQuality);
+
+  const existing = downloadJobs.get(jobKey);
+  if (!fresh && existing) {
+    if (existing.status === "ready" && existing.result?.filePath && fs.existsSync(existing.result.filePath)) {
+      return {
+        status: "ready",
+        jobId: jobKey,
+        quality: normalizedQuality,
+        progress: { current: 100, total: 100, percent: 100 },
+        result: existing.result,
+      };
+    }
+    if (existing.status === "pending") {
+      return {
+        status: "pending",
+        jobId: jobKey,
+        quality: normalizedQuality,
+        progress: existing.progress,
+        elapsedMs: Date.now() - existing.startedAt,
+      };
+    }
+    if (existing.status === "error" && (Date.now() - existing.updatedAt) < 4000) {
+      return {
+        status: "error",
+        jobId: jobKey,
+        quality: normalizedQuality,
+        error: existing.error,
+      };
+    }
+  }
+
+  // Fast-path check for an already-generated cached MP4 on disk
+  if (!fresh) {
+    for (const fname of findValidatedCachedMp4(jobKey)) {
+      const fullPath = path.join(DOWNLOAD_TEMP_DIR, fname);
+      const probe = await probeMedia(fullPath);
+      if (probe.isValid) {
+        const media = await getMedia(anilistId).catch(() => null);
+        const animeTitle = media?.title?.english || media?.title?.romaji || "";
+        const readyResult = {
+          filePath: fullPath,
+          provider: preferredProvider || fname.split("_")[4] || "cached",
+          lang: normalizedLang,
+          quality: normalizedQuality,
+          animeTitle,
+          probe,
+          cached: true,
+        };
+        downloadJobs.set(jobKey, {
+          key: jobKey,
+          status: "ready",
+          quality: normalizedQuality,
+          progress: { current: 100, total: 100, percent: 100 },
+          startedAt: Date.now(),
+          updatedAt: Date.now(),
+          result: readyResult,
+        });
+        return {
+          status: "ready",
+          jobId: jobKey,
+          quality: normalizedQuality,
+          progress: { current: 100, total: 100, percent: 100 },
+          result: readyResult,
+        };
+      }
+    }
+  }
+
+  const job = {
+    key: jobKey,
+    status: "pending",
+    quality: normalizedQuality,
+    progress: { current: 0, total: 0, percent: 0 },
+    startedAt: Date.now(),
+    updatedAt: Date.now(),
+    result: null,
+    error: null,
+    promise: null,
+  };
+  downloadJobs.set(jobKey, job);
+
+  job.promise = generateEpisodeMp4(anilistId, episode, audio, {
+    ...options,
+    preferredProvider,
+    lang: normalizedLang,
+    quality: normalizedQuality,
+    fresh,
+    signal: null, // Background job must survive short poll requests
+    onProgress: (prog) => {
+      job.progress = prog;
+      job.updatedAt = Date.now();
+    },
+  })
+    .then((result) => {
+      job.status = "ready";
+      job.progress = { current: 100, total: 100, percent: 100 };
+      job.updatedAt = Date.now();
+      job.result = result;
+      return result;
+    })
+    .catch((err) => {
+      job.status = "error";
+      job.error = err.message;
+      job.updatedAt = Date.now();
+      throw err;
+    });
+
+  // Prevent unhandled rejection when caller is polling asynchronously
+  job.promise.catch(() => {});
+
+  return {
+    status: "pending",
+    jobId: jobKey,
+    quality: normalizedQuality,
+    progress: job.progress,
+    elapsedMs: 0,
+  };
+}
+
+export async function resolveOrAwaitEpisodeMp4(anilistId, episode, audio = "sub", options = {}) {
+  const { preferredProvider = null, lang = "", quality = "720p", fresh = false } = options;
+  const normalizedLang = String(lang || (preferredProvider === "animesalt" ? "hin" : "")).trim().toLowerCase();
+  const normalizedQuality = normalizeQuality(quality);
+  const jobKey = buildJobKey(anilistId, episode, audio, preferredProvider, normalizedLang, normalizedQuality);
+  const existing = downloadJobs.get(jobKey);
+
+  if (!fresh && existing) {
+    if (existing.status === "ready" && existing.result?.filePath && fs.existsSync(existing.result.filePath)) {
+      return existing.result;
+    }
+    if (existing.status === "pending" && existing.promise) {
+      return await existing.promise;
+    }
+  }
+  return generateEpisodeMp4(anilistId, episode, audio, {
+    ...options,
+    preferredProvider,
+    lang: normalizedLang,
+    quality: normalizedQuality,
   });
 }
 

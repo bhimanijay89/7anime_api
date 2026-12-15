@@ -6,8 +6,11 @@ import path, { dirname, join } from "node:path";
 import worker from "./index.js";
 import { initHttpKeepAlive, getPublicBaseUrl } from "./core/http.js";
 import {
+  formatDownloadFilename,
   generateEpisodeMp4,
+  resolveOrAwaitEpisodeMp4,
   serveMp4File,
+  startOrPollDownloadJob,
   DOWNLOAD_TEMP_DIR,
   PROVIDER_PRIORITY
 } from "./services/download-service.js";
@@ -86,7 +89,23 @@ async function handleDownload(req, res) {
     let episode = parsedUrl.searchParams.get("episode") || parsedUrl.searchParams.get("ep") || "1";
     let audio = parsedUrl.searchParams.get("audio") || "sub";
     let provider = parsedUrl.searchParams.get("provider");
+    if (/^\/api\/([a-z0-9_-]+)\/download\/?$/i.test(pathname) && !provider) {
+      provider = pathname.match(/^\/api\/([a-z0-9_-]+)\/download\/?$/i)?.[1]?.toLowerCase() || null;
+    }
+    const episodeIdParam = parsedUrl.searchParams.get("episodeId") || parsedUrl.searchParams.get("epId") || "";
+    if (!anilistId && episodeIdParam) {
+      const mWatch = episodeIdParam.match(/watch\/([a-z0-9_-]+)\/(\d+)\/(sub|dub)\/([^/]+)/i);
+      if (mWatch) {
+        if (!provider) provider = mWatch[1].toLowerCase();
+        anilistId = mWatch[2];
+        audio = mWatch[3].toLowerCase();
+        const epNumMatch = mWatch[4].match(/(?:x|-)(\d+(?:\.\d+)?)$/);
+        if (epNumMatch) episode = epNumMatch[1];
+      }
+    }
     const lang = parsedUrl.searchParams.get("lang") || (provider === "animesalt" ? "hin" : "");
+    const quality = (parsedUrl.searchParams.get("quality") || "720p").trim().toLowerCase();
+    const mode = (parsedUrl.searchParams.get("mode") || "").trim().toLowerCase();
     const streamUrl = parsedUrl.searchParams.get("url");
     let filename = parsedUrl.searchParams.get("filename");
     const referer = parsedUrl.searchParams.get("referer");
@@ -99,31 +118,69 @@ async function handleDownload(req, res) {
       if (routeMatch[3]) audio = routeMatch[3];
     }
 
+    // Async JSON job polling mode (?mode=json) prevents Railway 60s edge timeouts during segment fetch
+    if (anilistId && mode === "json") {
+      const job = await startOrPollDownloadJob(anilistId, episode, audio, {
+        preferredProvider: provider,
+        lang,
+        quality,
+        fresh: parsedUrl.searchParams.get("fresh") === "1",
+        baseUrl: `http://127.0.0.1:${PORT}`,
+      });
+
+      const publicOrigin = resolveExternalOrigin(req);
+      const outputFilename = formatDownloadFilename(job.result || { lang, quality }, anilistId, episode, lang, filename);
+      const dlObj = new URL("/download", publicOrigin);
+      dlObj.searchParams.set("anilistId", String(anilistId));
+      dlObj.searchParams.set("episode", String(episode));
+      dlObj.searchParams.set("audio", audio);
+      if (provider) dlObj.searchParams.set("provider", provider);
+      if (lang) dlObj.searchParams.set("lang", lang);
+      dlObj.searchParams.set("quality", job.quality || quality);
+      dlObj.searchParams.set("filename", outputFilename);
+
+      const statusCode = job.status === "ready" ? 200 : job.status === "error" ? 500 : 202;
+      res.writeHead(statusCode, {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+      });
+      return res.end(JSON.stringify({
+        success: job.status !== "error",
+        status: job.status,
+        jobId: job.jobId,
+        quality: job.quality || quality,
+        progress: job.progress || { current: 0, total: 0, percent: 0 },
+        ...(job.elapsedMs !== undefined ? { elapsedMs: job.elapsedMs } : {}),
+        ...(job.error ? { error: job.error } : {}),
+        ...(job.status === "ready" ? {
+          filename: outputFilename,
+          downloadUrl: dlObj.href,
+          provider: job.result?.provider || provider || null,
+          lang: job.result?.lang || lang || null,
+          duration: job.result?.probe?.duration || null,
+          size: job.result?.probe?.size || null,
+        } : {}),
+      }));
+    }
+
     // Mode 1: Smart Provider Download with Fallback (when anilistId is present)
     if (anilistId) {
       const abortController = new AbortController();
       req.on("close", () => abortController.abort());
 
-      console.log(`[Server] Initiating smart MP4 download for AniList: ${anilistId}, Ep: ${episode}, Audio: ${audio}, Lang: ${lang || "default"}, Preferred: ${provider || "default priority"}`);
+      console.log(`[Server] Initiating smart MP4 download for AniList: ${anilistId}, Ep: ${episode}, Audio: ${audio}, Lang: ${lang || "default"}, Quality: ${quality}, Preferred: ${provider || "default priority"}`);
 
-      const result = await generateEpisodeMp4(anilistId, episode, audio, {
+      const result = await resolveOrAwaitEpisodeMp4(anilistId, episode, audio, {
         preferredProvider: provider,
         lang,
+        quality,
         fresh: parsedUrl.searchParams.get("fresh") === "1",
         signal: abortController.signal,
         baseUrl: `http://127.0.0.1:${PORT}`
       });
 
-      const resolvedLang = (result.lang || lang || "").toUpperCase();
-      const resHeight = result.probe?.video?.height ? `${result.probe.video.height}p` : "1080p";
-      const defaultName = result.animeTitle
-        ? `${result.animeTitle}-EP${episode}${resolvedLang ? `-${resolvedLang}` : ""}-${resHeight}`
-        : `anime_${anilistId}-EP${episode}${resolvedLang ? `-${resolvedLang}` : ""}-${resHeight}`;
-      const cleanBase = (filename || defaultName)
-        .replace(/[^a-zA-Z0-9_\-.]/g, "_")
-        .replace(/\.mp4$/i, "");
-      const outputFilename = `${cleanBase}.mp4`;
-
+      const outputFilename = formatDownloadFilename(result, anilistId, episode, lang, filename);
       return serveMp4File(req, res, result.filePath, outputFilename);
     }
 
@@ -147,6 +204,7 @@ async function handleDownload(req, res) {
           referer: referer || (isSettlar ? "https://embed.settlar.io/" : ""),
           isSettlar,
           lang,
+          quality,
           signal: abortController.signal
         }, targetPath);
       } else {
@@ -178,7 +236,11 @@ const server = http.createServer(async (req, res) => {
   console.log(`→ ${req.method} ${req.url}`);
 
   const pathname = req.url.split("?")[0];
-  if (pathname === "/download" || pathname.startsWith("/download/")) {
+  if (
+    pathname === "/download"
+    || pathname.startsWith("/download/")
+    || (/^\/api\/(?:[a-z0-9_-]+\/)?download\/?$/i.test(pathname) && /(?:^|[?&])mode=json(?:&|$)/i.test(req.url))
+  ) {
     return handleDownload(req, res);
   }
 
@@ -213,6 +275,10 @@ const server = http.createServer(async (req, res) => {
 });
 
 initHttpKeepAlive();
+
+// Prevent idle keep-alive socket close races with reverse proxies / polling clients
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
 
 server.listen(PORT, HOST, () => {
   console.log(`7Anime server → http://${HOST}:${PORT}`);

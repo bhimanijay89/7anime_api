@@ -322,6 +322,9 @@
     }
     .play-btn:hover { background: var(--accent-hover); }
     .dl-btn {
+      position: relative;
+      z-index: 2;
+      pointer-events: auto;
       padding: 6px 12px;
       background: #10b981;
       color: #0c0c0f;
@@ -330,9 +333,10 @@
       font-weight: 700;
       font-size: 12px;
       cursor: pointer;
-      transition: background 0.2s;
+      transition: background 0.2s, opacity 0.2s;
     }
     .dl-btn:hover { background: #34d399; }
+    .dl-btn:disabled { opacity: 0.65; cursor: wait; }
     .action-links {
       display: flex;
       gap: 8px;
@@ -577,13 +581,20 @@
           <option value="dub">Dubbed (Dub)</option>
         </select>
       </div>
-      <button class="btn-main" id="autoPlayBtn" onclick="playAutoWaterfall()">
+      <div class="input-group" style="max-width: 130px;">
+        <label for="dlQualitySelect">DL Quality</label>
+        <select id="dlQualitySelect">
+          <option value="720p" selected>720p (Fast)</option>
+          <option value="1080p">1080p (HD)</option>
+        </select>
+      </div>
+      <button type="button" class="btn-main" id="autoPlayBtn" onclick="playAutoWaterfall()">
         <span>▶ Play Server 1 (Auto)</span>
       </button>
-      <button class="btn-main" style="background: linear-gradient(135deg, #0ea5e9, #6366f1);" id="scanBtn" onclick="scanAllProviders()">
+      <button type="button" class="btn-main" style="background: linear-gradient(135deg, #0ea5e9, #6366f1);" id="scanBtn" onclick="scanAllProviders()">
         <span>⚡ Scan 6 Providers</span>
       </button>
-      <button class="dl-btn" style="padding: 11px 18px; border-radius: 8px; font-size: 13px;" onclick="triggerAutoDownload()">
+      <button type="button" id="autoDownloadBtn" class="dl-btn" style="padding: 11px 18px; border-radius: 8px; font-size: 13px;" onclick="triggerAutoDownload()">
         <span>⬇️ Download Episode MP4</span>
       </button>
     </div>
@@ -591,8 +602,8 @@
     <!-- Manual stream test -->
     <div class="manual-row">
       <input type="text" id="manualUrl" placeholder="Paste direct .m3u8 or .mp4 stream URL here to play or download..."/>
-      <button class="btn-main" style="padding: 9px 18px;" onclick="playManualStream()">▶️ Play URL</button>
-      <button class="dl-btn" style="padding: 9px 18px;" onclick="downloadManualStream()">⬇️ Download</button>
+      <button type="button" class="btn-main" style="padding: 9px 18px;" onclick="playManualStream()">▶️ Play URL</button>
+      <button type="button" id="manualDownloadBtn" class="dl-btn" style="padding: 9px 18px;" onclick="downloadManualStream()">⬇️ Download</button>
     </div>
   </div>
 
@@ -1258,17 +1269,121 @@
     scanStatus.innerText = `Scan complete: ${successCount} provider(s) ready with stream output.`;
   }
 
+  let downloadJobInProgress = false;
+
+  function triggerBrowserSave(fileUrl, filename) {
+    const a = document.createElement("a");
+    a.href = fileUrl;
+    if (filename) a.download = filename;
+    a.rel = "noopener";
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => a.remove(), 2500);
+  }
+
+  async function pollAndSaveMp4(baseParamsUrl, buttonEl, idleHtml, labelText) {
+    if (downloadJobInProgress) return;
+    downloadJobInProgress = true;
+    const scanStatusEl = document.getElementById("scanStatus");
+    const setDlStatus = (msg) => {
+      if (watchdogStatus) watchdogStatus.innerText = msg;
+      if (scanStatusEl) scanStatusEl.innerText = msg;
+    };
+    if (buttonEl) {
+      buttonEl.disabled = true;
+      buttonEl.innerHTML = `<span>⏳ Preparing ${escapeHtml(labelText)}...</span>`;
+    }
+    const pollUrl = new URL(baseParamsUrl, window.location.origin);
+    pollUrl.searchParams.set("mode", "json");
+    setDlStatus(`⏳ Preparing ${labelText}...`);
+
+    try {
+      const deadline = Date.now() + 8 * 60_000;
+      let transientErrors = 0;
+      while (Date.now() < deadline) {
+        let res, data;
+        try {
+          res = await fetch(pollUrl.href, { cache: "no-store" });
+          data = await res.json().catch(() => null);
+          transientErrors = 0;
+        } catch (netErr) {
+          transientErrors++;
+          if (transientErrors >= 5) throw netErr;
+          setDlStatus(`⏳ Reconnecting (${transientErrors}/5)...`);
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+        if (!res.ok && res.status !== 202) {
+          throw new Error(data?.error || `Download prepare failed (HTTP ${res.status})`);
+        }
+        if (data?.status === "error") {
+          throw new Error(data.error || "Download generation failed");
+        }
+        if (data?.status === "ready" && data.downloadUrl) {
+          const resolvedUrl = new URL(data.downloadUrl, window.location.origin).href;
+          if (buttonEl) buttonEl.innerHTML = `<span>✅ Saving MP4...</span>`;
+          setDlStatus(`✅ Ready! Saving ${data.filename || "episode.mp4"}`);
+          triggerBrowserSave(resolvedUrl, data.filename || "episode.mp4");
+          setTimeout(() => {
+            if (buttonEl) {
+              buttonEl.disabled = false;
+              buttonEl.innerHTML = idleHtml;
+            }
+          }, 2200);
+          return;
+        }
+        const pct = Number(data?.progress?.percent || 0);
+        const cur = Number(data?.progress?.current || 0);
+        const tot = Number(data?.progress?.total || 0);
+        const progText = tot > 0 ? `${pct}% (${cur}/${tot})` : (pct > 0 ? `${pct}%` : "resolving stream...");
+        if (buttonEl) {
+          buttonEl.innerHTML = `<span>⏳ Preparing ${escapeHtml(labelText)} (${escapeHtml(progText)})</span>`;
+        }
+        setDlStatus(`⏳ Downloading & muxing ${labelText}: ${progText}`);
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+      throw new Error("Download preparation timed out after 8 minutes");
+    } catch (err) {
+      setDlStatus(`❌ Download failed: ${err.message}`);
+      alert(`Download failed: ${err.message}`);
+      if (buttonEl) {
+        buttonEl.disabled = false;
+        buttonEl.innerHTML = idleHtml;
+      }
+    } finally {
+      downloadJobInProgress = false;
+    }
+  }
+
   function triggerAutoDownload() {
     const id = document.getElementById("anilistId").value.trim();
-    const ep = document.getElementById("epNum").value.trim() || 1;
+    const ep = document.getElementById("epNum").value.trim() || "1";
     const audio = document.getElementById("audioSelect").value || "sub";
+    const quality = document.getElementById("dlQualitySelect")?.value || "720p";
     if (!id) return alert("Please enter an AniList ID");
+
+    const btn = document.getElementById("autoDownloadBtn");
+    const idleHtml = `<span>⬇️ Download Episode MP4</span>`;
     const isServer2 = autoPlayState?.activeServer === 2;
-    const s2Prov = autoPlayState?.server2?.provider || "animesalt";
-    const lang = isServer2 ? (autoPlayState.activeLangCode || window.activeAnimeSaltLang || "hin") : "";
-    const extra = isServer2 ? `&provider=${encodeURIComponent(s2Prov)}&lang=${encodeURIComponent(lang)}` : "";
-    const nameSuffix = isServer2 ? `-${lang.toUpperCase()}` : `_${audio}`;
-    window.location.href = `/download?anilistId=${id}&episode=${ep}&audio=${audio}${extra}&filename=anime_${id}-EP${ep}${nameSuffix}.mp4`;
+    const activeProv = isServer2
+      ? (autoPlayState?.server2?.provider || "animesalt")
+      : (autoPlayState?.currentProvider || autoPlayState?.server1?.provider || "");
+    const lang = (isServer2 || activeProv === "animesalt" || activeProv === "nxsha")
+      ? (autoPlayState?.activeLangCode || window.activeAnimeSaltLang || "hin")
+      : "";
+
+    const dlUrl = new URL("/download", window.location.origin);
+    dlUrl.searchParams.set("anilistId", id);
+    dlUrl.searchParams.set("episode", ep);
+    dlUrl.searchParams.set("audio", audio);
+    dlUrl.searchParams.set("quality", quality);
+    if (activeProv) dlUrl.searchParams.set("provider", activeProv);
+    if (lang) dlUrl.searchParams.set("lang", lang);
+
+    const langTag = lang ? `${lang.toUpperCase()} ` : "";
+    const labelText = `${langTag}${quality} MP4`;
+    return pollAndSaveMp4(dlUrl.href, btn, idleHtml, labelText);
   }
 
   function openDownloadModal(providerKey) {
@@ -1282,34 +1397,44 @@
     const id = document.getElementById("anilistId").value || "anime";
     const ep = document.getElementById("epNum").value || "1";
     const audio = document.getElementById("audioSelect").value || "sub";
-    // Section 1: Browser Direct Video Download
+    const quality = document.getElementById("dlQualitySelect")?.value || "720p";
+    const isCustom = providerKey === "custom";
     const saltCode = (providerKey === "animesalt" || providerKey === "nxsha")
       ? (window.activeAnimeSaltLang || getDefaultLangCode(data) || "hin")
       : "";
     const filenameBase = saltCode
-      ? `${providerKey}_anilist_${id}-EP${ep}-${saltCode.toUpperCase()}`
-      : `${providerKey}_anilist_${id}_ep${ep}_${audio}`;
+      ? `${providerKey}_anilist_${id}-EP${ep}-${saltCode.toUpperCase()}-${quality}`
+      : `${providerKey}_anilist_${id}_ep${ep}_${audio}-${quality}`;
     const saltLang = saltCode ? `&lang=${encodeURIComponent(saltCode)}` : "";
-    const downloadUrl = `/download?anilistId=${id}&episode=${ep}&audio=${audio}&provider=${providerKey}${saltLang}&filename=${filenameBase}.mp4`;
-    const directUrlFallback = `/download?url=${encodeURIComponent(data.streamUrl)}&filename=${filenameBase}.mp4&provider=${providerKey}${saltLang}`;
+    const downloadUrl = isCustom
+      ? `${window.location.origin}/download?url=${encodeURIComponent(data.streamUrl)}&filename=${encodeURIComponent(filenameBase)}.mp4&quality=${encodeURIComponent(quality)}`
+      : `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&provider=${encodeURIComponent(providerKey)}${saltLang}&quality=${encodeURIComponent(quality)}&filename=${encodeURIComponent(filenameBase)}.mp4`;
+    const autoFallbackUrl = `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&quality=${encodeURIComponent(quality)}&filename=${encodeURIComponent(filenameBase)}_auto.mp4`;
 
-    html += `
+    modalTitle.innerText = `⬇️ Download Video Options (${providerKey.toUpperCase()})`;
+    let html = `
       <div class="modal-section">
         <div class="modal-section-title">
           <span>⚡ Method 1: Universal MP4 Download (Production Pipeline)</span>
           <span style="font-size:11px; padding:2px 8px; border-radius:4px; background:rgba(16,185,129,0.2); color:#10b981;">Recommended</span>
         </div>
         <p style="font-size:12px; color:var(--muted); line-height:1.4;">
-          Processes full episode into a 100% compliant <b>MP4 container</b> (H.264 video + AAC audio) with faststart metadata.<br/>
-          Playable in Windows Media Player, VLC, iOS, Android, and modern browsers. Automatically falls back if provider fails.
+          Processes full episode into a compliant <b>MP4 container</b> (${escapeHtml(quality)} H.264 + AAC) with faststart metadata.<br/>
+          Playable in Windows Media Player, VLC, iOS, Android, and modern browsers. Uses async preparation to avoid proxy timeouts.
         </p>
         <div style="margin-top:6px; display:flex; gap:10px; flex-wrap:wrap;">
-          <a class="download-action-btn" href="${downloadUrl}" download="${filenameBase}.mp4">
+          ${isCustom ? `
+          <a class="download-action-btn" href="${downloadUrl}" download="${escapeHtml(filenameBase)}.mp4">
+            ⬇️ Download Verified MP4
+          </a>
+          ` : `
+          <button type="button" class="download-action-btn" onclick="pollAndSaveMp4('${downloadUrl}', this, '⬇️ Download Verified MP4 (${providerKey.toUpperCase()})', '${saltCode ? saltCode.toUpperCase() + ' ' : ''}${quality} MP4')">
             ⬇️ Download Verified MP4 (${providerKey.toUpperCase()})
-          </a>
-          <a class="download-action-btn" style="background:#4f46e5;" href="/download?anilistId=${id}&episode=${ep}&audio=${audio}&filename=${filenameBase}_auto.mp4" download="${filenameBase}_auto.mp4">
+          </button>
+          <button type="button" class="download-action-btn" style="background:#4f46e5;" onclick="pollAndSaveMp4('${autoFallbackUrl}', this, '🔄 Auto Fallback MP4', 'Auto ${quality} MP4')">
             🔄 Auto Fallback MP4
-          </a>
+          </button>
+          `}
         </div>
       </div>
     `;
