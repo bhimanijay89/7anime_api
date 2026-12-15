@@ -1,5 +1,5 @@
 import { getMedia } from "../core/anilist.js";
-import { dedupeInflight, fetchWithRetry, fetchWithTimeout, withTimeout } from "../core/http.js";
+import { dedupeInflight, fetchWithRetry, fetchWithTimeout, getPublicBaseUrl, withTimeout } from "../core/http.js";
 import { findVideoExtractor } from "../extractors/index.js";
 import {
   attr,
@@ -38,6 +38,9 @@ const sourceCache = new Map();
 const sourceInflight = new Map();
 const langMemCache = new Map();
 const scriptApiCache = new Map();
+const streamInflight = new Map();
+const manifestCache = new Map();
+const MANIFEST_CACHE_TTL = 20_000;
 
 const BLOCKED_MEDIA_ASSET_RE = /\.(?:js|mjs|css|woff2?|ttf|otf|eot|svg|html?)(?:$|\?)/i;
 
@@ -910,14 +913,15 @@ async function resolveRavokSource(slug, preloadedPage = null) {
   });
 }
 
-function streamUrl(requestUrl, slug, audio, language, resource = "") {
-  const url = new URL(`/stream/animesalt/${encodeURIComponent(slug)}/${audio}`, requestUrl);
+function streamUrl(baseOrReq, slug, audio, language, resource = "") {
+  const base = typeof baseOrReq === "string" ? baseOrReq : getPublicBaseUrl(baseOrReq);
+  const url = new URL(`/stream/animesalt/${encodeURIComponent(slug)}/${audio}`, base);
   if (language) url.searchParams.set("lang", language);
   if (resource) url.searchParams.set("resource", Buffer.from(resource).toString("base64url"));
   return url.href;
 }
 
-function rewriteManifest(manifest, source, baseUrl, requestUrl, slug, audio, language) {
+function rewriteManifest(manifest, source, baseUrl, publicBase, slug, audio, language) {
   const chosen = findMatchingTrack(source.audioTracks, language)
     ?? source.audioTracks.find((track) => track.language === language || track.name === language);
   const rewriteResource = (uri, trackLang = language) => {
@@ -927,7 +931,7 @@ function rewriteManifest(manifest, source, baseUrl, requestUrl, slug, audio, lan
     }
     source.allowedOrigins.add(target.origin);
     source.allowedResources?.add(target.href);
-    return streamUrl(requestUrl, slug, audio, trackLang, target.href);
+    return streamUrl(publicBase, slug, audio, trackLang, target.href);
   };
 
   let seenHeader = false;
@@ -1006,7 +1010,8 @@ async function handleStream(request, rawSlug, rawAudio) {
     return json({ success: false, error: "Category must be 'sub' or 'dub'" }, 400);
   }
 
-  const requestUrl = new URL(request.url);
+  const publicBase = getPublicBaseUrl(request);
+  const requestUrl = new URL(request.url, publicBase);
   const rawLang = (requestUrl.searchParams.get("lang") ?? "").trim();
   if (rawLang && !/^[a-z0-9_-]{1,32}$/i.test(rawLang)) {
     return json({ success: false, error: "Invalid lang parameter" }, 400);
@@ -1014,28 +1019,55 @@ async function handleStream(request, rawSlug, rawAudio) {
 
   const resourceParam = requestUrl.searchParams.get("resource") ?? "";
   try {
-    const source = await resolveRavokSource(slug);
-    const availableLanguages = buildAvailableLanguages(source.audioTracks, source.frames);
-    let selected = null;
-    if (rawLang) {
-      selected = findMatchingTrack(source.audioTracks, rawLang);
-      if (!selected) {
-        return json({
-          success: false,
-          error: `Requested AnimeSalt audio track '${rawLang}' is unavailable`,
-          availableLanguages,
-        }, 404);
+    const streamMeta = await dedupeInflight(
+      streamInflight,
+      `meta:${slug}:${audio}:${rawLang || "default"}`,
+      async () => {
+        const resolved = await resolveRavokSource(slug);
+        const availableLanguages = buildAvailableLanguages(resolved.audioTracks, resolved.frames);
+        const track = rawLang
+          ? findMatchingTrack(resolved.audioTracks, rawLang)
+          : preferredLanguage(resolved.audioTracks, audio);
+        if (!track) {
+          const errMsg = rawLang
+            ? `Requested AnimeSalt audio track '${rawLang}' is unavailable`
+            : "Requested AnimeSalt audio track is unavailable";
+          const err = new Error(errMsg);
+          err.status = 404;
+          err.availableLanguages = availableLanguages;
+          throw err;
+        }
+        const code = normalizeLanguageCode(track.language || track.name) || track.language || track.name;
+        return { source: resolved, selected: track, selectedCode: code };
       }
-    } else {
-      // Default to Hindi ('hin') when available; fallback to Japanese -> English -> first track
-      selected = preferredLanguage(source.audioTracks, audio);
-      if (!selected) {
-        return json({
-          success: false,
-          error: "Requested AnimeSalt audio track is unavailable",
-          availableLanguages,
-        }, 404);
+    ).catch((err) => {
+      if (err?.status === 404) {
+        return { earlyResponse: json({ success: false, error: err.message, availableLanguages: err.availableLanguages ?? [] }, 404) };
       }
+      throw err;
+    });
+    if (streamMeta.earlyResponse) return streamMeta.earlyResponse;
+    const { source, selectedCode } = streamMeta;
+
+    const manifestCacheKey = `${publicBase}:${slug}:${audio}:${selectedCode}:${resourceParam || "master"}`;
+    const cachedManifest = !request.headers.get("range") && request.method === "GET"
+      ? manifestCache.get(manifestCacheKey)
+      : null;
+    if (cachedManifest && cachedManifest.expiresAt > Date.now()) {
+      return mediaResponse(cachedManifest.body, 200, {
+        "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+        "X-Stream-Cache": "HIT",
+      });
+    }
+
+    // Master manifest is already fetched inside resolveRavokSource — rewrite and serve immediately
+    if (!resourceParam && source.manifest && request.method === "GET") {
+      const rewritten = rewriteManifest(source.manifest, source, source.manifestUrl, publicBase, slug, audio, selectedCode);
+      setBounded(manifestCache, manifestCacheKey, { body: rewritten, expiresAt: Date.now() + MANIFEST_CACHE_TTL });
+      return mediaResponse(rewritten, 200, {
+        "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+        "X-Stream-Cache": "SOURCE",
+      });
     }
 
     let upstreamUrl = source.manifestUrl;
@@ -1066,6 +1098,50 @@ async function handleStream(request, rawSlug, rawAudio) {
       : { "User-Agent": UA, Accept: "*/*", Referer: source.embedUrl };
     const range = request.headers.get("range");
     if (range) headers.Range = range;
+
+    // Deduplicate concurrent manifest / cold upstream requests so hls.js retries share one fetch
+    const isLikelyManifest = request.method === "GET" && !range && (!resourceParam || /\.m3u8(?:$|\?)/i.test(upstreamUrl));
+    if (isLikelyManifest) {
+      const result = await dedupeInflight(streamInflight, `fetch:${manifestCacheKey}`, async () => {
+        const up = await fetchWithRetry(upstreamUrl, { method: "GET", headers }, 6000, 1);
+        if (!up.ok) {
+          return { errorStatus: up.status >= 400 ? up.status : 502 };
+        }
+        const rawBuf = Buffer.from(await up.arrayBuffer());
+        const txt = rawBuf.toString("utf8").replace(/^\uFEFF/, "").trimStart();
+        if (txt.startsWith("#EXTM3U")) {
+          const rewritten = rewriteManifest(txt, source, upstreamUrl, publicBase, slug, audio, selectedCode);
+          setBounded(manifestCache, manifestCacheKey, { body: rewritten, expiresAt: Date.now() + MANIFEST_CACHE_TTL });
+          return { isManifest: true, body: rewritten };
+        }
+        return { isManifest: false, raw: rawBuf, txt, up };
+      });
+      if (result.errorStatus) {
+        return json({ success: false, error: `AnimeSalt media request failed (HTTP ${result.errorStatus})` }, result.errorStatus);
+      }
+      if (result.isManifest) {
+        return mediaResponse(result.body, 200, { "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8" });
+      }
+      const { raw, txt, up } = result;
+      const upstreamType = up.headers.get("content-type");
+      const isObfuscatedSegment = isObfuscatedMediaCdnUrl(targetObj);
+      const looksLikeTs = isTransportStream(raw)
+        || raw[0] === 0x47
+        || (isObfuscatedSegment && raw.length > 0 && !txt.startsWith("<") && !txt.startsWith("{"));
+      const responseHeaders = {
+        "Content-Type": looksLikeTs
+          ? "video/mp2t"
+          : /\.aac(?:$|\?)/i.test(upstreamUrl)
+            ? "audio/aac"
+            : upstreamType ?? "application/octet-stream",
+      };
+      for (const name of ["content-range", "accept-ranges", "etag", "last-modified"]) {
+        const value = up.headers.get(name);
+        if (value) responseHeaders[name] = value;
+      }
+      return mediaResponse(raw, up.status, responseHeaders);
+    }
+
     const upstream = await fetchWithRetry(upstreamUrl, {
       method: request.method === "HEAD" ? "HEAD" : "GET",
       headers,
@@ -1087,8 +1163,8 @@ async function handleStream(request, rawSlug, rawAudio) {
     const raw = Buffer.from(await upstream.arrayBuffer());
     const text = raw.toString("utf8").replace(/^\uFEFF/, "").trimStart();
     if (text.startsWith("#EXTM3U")) {
-      const selectedCode = normalizeLanguageCode(selected.language || selected.name) || selected.language || selected.name;
-      const rewritten = rewriteManifest(text, source, upstreamUrl, requestUrl, slug, audio, selectedCode);
+      const rewritten = rewriteManifest(text, source, upstreamUrl, publicBase, slug, audio, selectedCode);
+      setBounded(manifestCache, manifestCacheKey, { body: rewritten, expiresAt: Date.now() + MANIFEST_CACHE_TTL });
       return mediaResponse(rewritten, 200, { "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8" });
     }
 
@@ -1308,7 +1384,8 @@ async function tryExtractSecondaryMirrors(frames, pageUrl, audio, preferredCode)
 
 async function handleWatch(request, anilistId, audio, slug) {
   if (audio !== "sub" && audio !== "dub") return json({ error: "audio must be sub or dub" }, 400);
-  const requestUrl = new URL(request.url);
+  const publicBase = getPublicBaseUrl(request);
+  const requestUrl = new URL(request.url, publicBase);
   const requestedLang = (requestUrl.searchParams.get("lang") ?? "").trim();
 
   const media = await getMedia(anilistId);
@@ -1322,7 +1399,7 @@ async function handleWatch(request, anilistId, audio, slug) {
 
   const ravokTracks = ravok?.audioTracks ?? [];
   const availableLanguages = buildAvailableLanguages(ravokTracks, frames);
-  const streamsByLanguage = buildStreamsByLanguage(request.url, slug, audio, availableLanguages);
+  const streamsByLanguage = buildStreamsByLanguage(publicBase, slug, audio, availableLanguages);
 
   const activeRavok = preferredLanguage(
     ravokTracks.map((track) => ({ ...track, language: track.language || track.name })),
@@ -1348,10 +1425,10 @@ async function handleWatch(request, anilistId, audio, slug) {
     const norm = normalizeLanguageEntry(track.language, track.name);
     const isCurrentActive = Boolean(defaultLanguage && defaultLanguage === norm.code);
     streams.push({
-      url: streamUrl(request.url, slug, audio, norm.code),
+      url: streamUrl(publicBase, slug, audio, norm.code),
       type: "hls",
       server: ravok?.serverName || "Ravok",
-      referer: requestUrl.origin + "/",
+      referer: `${publicBase}/`,
       priority: 5,
       isActive: isCurrentActive,
       language: norm.name,
@@ -1426,6 +1503,43 @@ async function handleWatch(request, anilistId, audio, slug) {
     }
   }
 
+  // Pre-warm rewritten master manifest (plus default variant in background) so player avoids cold latency
+  if (ravok?.manifest && defaultLanguage) {
+    try {
+      const masterCacheKey = `${publicBase}:${slug}:${audio}:${defaultLanguage}:master`;
+      const rewrittenMaster = rewriteManifest(ravok.manifest, ravok, ravok.manifestUrl, publicBase, slug, audio, defaultLanguage);
+      setBounded(manifestCache, masterCacheKey, { body: rewrittenMaster, expiresAt: Date.now() + MANIFEST_CACHE_TTL });
+      // Background pre-warm first variant playlist URI if any
+      const firstVariantLine = ravok.manifest.split(/\r?\n/).find((l) => l.trim() && !l.trim().startsWith("#"));
+      if (firstVariantLine) {
+        const variantTarget = new URL(firstVariantLine.trim(), ravok.manifestUrl);
+        const variantResource = Buffer.from(variantTarget.href).toString("base64url");
+        const variantKey = `${publicBase}:${slug}:${audio}:${defaultLanguage}:${variantResource}`;
+        if (!manifestCache.get(variantKey)) {
+          setImmediate(() => {
+            dedupeInflight(streamInflight, `fetch:${variantKey}`, async () => {
+              const isAsCdn = /^as-cdn\d*\.[a-z0-9-]+$/i.test(variantTarget.hostname);
+              let embedOrigin = "https://ravok.buzz";
+              try { embedOrigin = new URL(ravok.embedUrl).origin; } catch {}
+              const headers = isAsCdn
+                ? { "User-Agent": UA, Accept: "*/*", Origin: embedOrigin }
+                : { "User-Agent": UA, Accept: "*/*", Referer: ravok.embedUrl };
+              const up = await fetchWithRetry(variantTarget.href, { method: "GET", headers }, 6000, 0);
+              if (!up.ok) return { errorStatus: up.status };
+              const txt = (await up.text()).replace(/^\uFEFF/, "").trimStart();
+              if (!txt.startsWith("#EXTM3U")) return { isManifest: false };
+              const rewritten = rewriteManifest(txt, ravok, variantTarget.href, publicBase, slug, audio, defaultLanguage);
+              setBounded(manifestCache, variantKey, { body: rewritten, expiresAt: Date.now() + MANIFEST_CACHE_TTL });
+              return { isManifest: true, body: rewritten };
+            }).catch(() => {});
+          });
+        }
+      }
+    } catch {
+      // Non-fatal background warm failure
+    }
+  }
+
   return json({
     anilistId: Number(anilistId),
     episode: Number(episode.number),
@@ -1460,7 +1574,7 @@ export default {
       try {
         const epParam = langMatch[1] || url.searchParams.get("episodeId") || "";
         const category = url.searchParams.get("category") || url.searchParams.get("audio") || "sub";
-        return json(await getLanguages(epParam, request.url, category));
+        return json(await getLanguages(epParam, getPublicBaseUrl(request), category));
       } catch (error) {
         return json({ success: false, error: error.message }, error.status ?? 500);
       }

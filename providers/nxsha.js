@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
-import { dedupeInflight, fetchWithRetry, fetchWithTimeout, withTimeout } from "../core/http.js";
+import { dedupeInflight, fetchWithRetry, fetchWithTimeout, getPublicBaseUrl, withTimeout } from "../core/http.js";
 import { episodeMeta } from "../core/new-provider-utils.js";
 import { getAsync, isFresh, setAsync } from "../core/smartcache.js";
-import { buildHlsProxyUrl } from "../services/hls-proxy.js";
+import { buildHlsProxyUrl, handleHlsProxy, prewarmHlsProxyUrl } from "../services/hls-proxy.js";
 import { resolveTmdbMapping, TMDB_MAP_TTL } from "../services/tmdb-mapper.js";
 
 export const NXSHA_STATIC_TTL = TMDB_MAP_TTL; // 345,600s (4 days)
@@ -486,8 +486,8 @@ async function handleWatch(request, rawAnilistId, rawAudio, rawEpToken) {
     return nxshaJson({ success: false, error: "audio must be sub or dub" }, 400);
   }
 
-  const reqUrl = new URL(request.url);
-  const origin = reqUrl.origin;
+  const origin = getPublicBaseUrl(request);
+  const reqUrl = new URL(request.url, origin);
   const qTmdbId = (reqUrl.searchParams.get("tmdbId") || "").trim();
   const qSeason = (reqUrl.searchParams.get("season") || "").trim();
   const qEp = (reqUrl.searchParams.get("ep") || reqUrl.searchParams.get("episode") || "").trim();
@@ -552,6 +552,10 @@ async function handleWatch(request, rawAnilistId, rawAudio, rawEpToken) {
     ?? enriched.find((x) => x.type === "hls")
     ?? enriched[0];
 
+  if (activeItem?.type === "hls" && activeItem.proxiedUrl) {
+    prewarmHlsProxyUrl(activeItem.proxiedUrl);
+  }
+
   const streams = enriched.map((item) => {
     const isCurrentActive = item === activeItem;
     return {
@@ -590,10 +594,58 @@ async function handleWatch(request, rawAnilistId, rawAudio, rawEpToken) {
   });
 }
 
+const nxshaStreamInflight = new Map();
+
+async function handleStream(request, rawAnilistId, rawAudio, rawEpToken) {
+  const origin = getPublicBaseUrl(request);
+  const reqUrl = new URL(request.url, origin);
+  const requestedLang = (reqUrl.searchParams.get("lang") || "").trim();
+  const qTmdbId = (reqUrl.searchParams.get("tmdbId") || "").trim();
+  const qSeason = (reqUrl.searchParams.get("season") || "").trim();
+  const qEp = (reqUrl.searchParams.get("ep") || reqUrl.searchParams.get("episode") || "").trim();
+  const qType = (reqUrl.searchParams.get("type") || "").trim();
+
+  const { episode, tmdbFromToken, seasonFromToken } = parseWatchToken(rawEpToken, qEp);
+  const effectiveTmdb = qTmdbId || tmdbFromToken || "";
+  const effectiveSeason = qSeason || (seasonFromToken ? String(seasonFromToken) : "");
+  const dedupeKey = `${origin}:${rawAnilistId}:${rawAudio}:${episode}:${effectiveTmdb}:${effectiveSeason}:${requestedLang}`;
+
+  const target = await dedupeInflight(nxshaStreamInflight, dedupeKey, async () => {
+    const mapping = await resolveTmdbMapping(rawAnilistId, {
+      tmdbId: effectiveTmdb,
+      season: effectiveSeason,
+      type: qType,
+    });
+    const { items } = await extractNxshaSources(
+      mapping.tmdbId,
+      mapping.type,
+      mapping.season,
+      episode,
+      mapping.imdbId
+    );
+    const availableLanguages = buildAvailableLanguages(items);
+    const defaultLang = pickDefaultLangCode(availableLanguages, requestedLang, String(rawAudio || "sub").toLowerCase()) || "hin";
+    const hlsItems = items.filter((x) => x.type === "hls");
+    const chosen = hlsItems.find((x) => x.languageCode === defaultLang) ?? hlsItems[0];
+    if (!chosen) return null;
+    return buildHlsProxyUrl(origin, chosen.url, chosen.referer);
+  });
+
+  if (!target) {
+    return nxshaJson({ success: false, error: "No playable Nxsha HLS stream found" }, 404);
+  }
+  return handleHlsProxy(new Request(target, { method: request.method, headers: request.headers }));
+}
+
 export default {
   async fetch(request) {
-    const url = new URL(request.url);
+    const url = new URL(request.url, getPublicBaseUrl(request));
     try {
+      const streamMatch = url.pathname.match(/^\/stream\/nxsha\/(\d+)\/(sub|dub)\/([^/]+)\/?$/i);
+      if (streamMatch) {
+        return await handleStream(request, streamMatch[1], streamMatch[2], streamMatch[3]);
+      }
+
       const watchMatch = url.pathname.match(/^\/watch\/nxsha\/(\d+)\/(sub|dub)\/([^/]+)\/?$/i);
       if (watchMatch) {
         return await handleWatch(request, watchMatch[1], watchMatch[2], watchMatch[3]);

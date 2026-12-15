@@ -1,5 +1,5 @@
 import { getMedia } from "../core/anilist.js";
-import { dedupeInflight, withTimeout } from "../core/http.js";
+import { dedupeInflight, getPublicBaseUrl, withTimeout } from "../core/http.js";
 import { getAsync, isFresh, setAsync } from "../core/smartcache.js";
 import {
   buildFilteredEpisodesWithCache,
@@ -7,7 +7,7 @@ import {
   SERVER2_PROVIDER,
   SERVER2_PROVIDERS,
 } from "../core/episode-strategy.js";
-import { buildHlsProxyUrl } from "./hls-proxy.js";
+import { buildHlsProxyUrl, prewarmHlsProxyUrl } from "./hls-proxy.js";
 import anihqHandler from "../providers/anihq.js";
 import anikotoHandler from "../providers/anikoto.js";
 import pahenimeHandler from "../providers/pahenime.js";
@@ -16,8 +16,8 @@ import animesaltHandler, { getEpisodes as getAnimesaltEpisodes } from "../provid
 import nxshaHandler from "../providers/nxsha.js";
 
 const WINNER_TTL = 4 * 24 * 60 * 60 * 1000; // 345,600s (4 days)
-const STEP_TIMEOUT_MS = 18_000;
-const SERVER2_TIMEOUT_MS = 15_000;
+const STEP_TIMEOUT_MS = 22_000;
+const SERVER2_TIMEOUT_MS = 25_000;
 const winnerMemCache = new Map();
 const resolveInflight = new Map();
 
@@ -114,7 +114,7 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
   }
 
   const watchRes = await withTimeout(
-    () => handler.fetch(new Request(watchUrl.toString(), { method: "GET" })),
+    () => handler.fetch(new Request(watchUrl.toString(), { method: "GET", headers: extraOpts.headers })),
     stepTimeoutMs,
     `${provider} watch`
   );
@@ -130,6 +130,9 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
   }
 
   const active = playable.find((s) => s.isActive) ?? playable[0];
+  if (active?.url && active.url.includes("/proxy/hls")) {
+    prewarmHlsProxyUrl(active.url);
+  }
   return {
     provider,
     episodeId: targetEpisodeId,
@@ -150,8 +153,8 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
  * and Server 2 (AnimeSalt multi-language) for unified playback & automatic stall failover.
  */
 export async function resolveAutoStream(request, params = {}) {
-  const url = new URL(request.url);
-  const origin = url.origin;
+  const origin = getPublicBaseUrl(request);
+  const url = new URL(request.url, origin);
 
   const rawAnilistId = params.anilistId || url.searchParams.get("anilistId") || url.searchParams.get("id") || "";
   const rawEp = params.episode || url.searchParams.get("episode") || url.searchParams.get("ep") || "1";
@@ -184,7 +187,7 @@ export async function resolveAutoStream(request, params = {}) {
     throw Object.assign(new Error("category must be 'sub' or 'dub'"), { status: 400 });
   }
 
-  const dedupeKey = `auto:${anilistId}:${category}:${epNum}:${preferred}:${s2Preferred}:${lang}:${tmdbId}:${season}:${qEp}:${serverMode}:${[...excludeSet].sort().join(",")}`;
+  const dedupeKey = `auto:${origin}:${anilistId}:${category}:${epNum}:${preferred}:${s2Preferred}:${lang}:${tmdbId}:${season}:${qEp}:${serverMode}:${[...excludeSet].sort().join(",")}`;
 
   const media = await getMedia(anilistId).catch(() => null);
 
@@ -204,7 +207,7 @@ export async function resolveAutoStream(request, params = {}) {
       for (let i = 0; i < ordered.length; i++) {
         const provider = ordered[i];
         try {
-          const resolved = await trySingleProvider(provider, anilistId, epNum, category, origin, media);
+          const resolved = await trySingleProvider(provider, anilistId, epNum, category, origin, media, "", STEP_TIMEOUT_MS, { headers: request.headers });
           if (provider !== cachedWinner) {
             await setWinningProvider(anilistId, category, provider);
           }
@@ -234,6 +237,7 @@ export async function resolveAutoStream(request, params = {}) {
                 tmdbId,
                 season,
                 ep: qEp,
+                headers: request.headers,
               }),
               SERVER2_TIMEOUT_MS,
               `Server 2 (${provName})`

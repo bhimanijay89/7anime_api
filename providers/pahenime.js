@@ -8,7 +8,7 @@ import {
   titleMarkersConflict,
 } from "../core/new-provider-utils.js";
 import { delAsync, getAsync, isFresh, setAsync, SHOW_IDENTITY_TTL } from "../core/smartcache.js";
-import { dedupeInflight } from "../core/http.js";
+import { dedupeInflight, getPublicBaseUrl } from "../core/http.js";
 import { wreqFetch } from "../core/wreq.js";
 
 const SITE = "https://pahenime.com";
@@ -482,14 +482,15 @@ function streamResponse(body, contentType, status = 200) {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET,HEAD,OPTIONS",
       "Access-Control-Allow-Headers": "Range",
-      "Cache-Control": "private, max-age=30",
+      "Cache-Control": status >= 400 ? "no-store, no-cache, must-revalidate" : "private, max-age=30",
       "Content-Type": contentType,
     },
   });
 }
 
 async function handleStream(request) {
-  const requestUrl = new URL(request.url);
+  const publicBase = getPublicBaseUrl(request);
+  const requestUrl = new URL(request.url, publicBase);
   const episode = requestUrl.searchParams.get("episode") ?? "";
   const quality = requestUrl.searchParams.get("quality") ?? "";
   const audioIndex = Number(requestUrl.searchParams.get("audioIndex"));
@@ -524,7 +525,7 @@ async function handleStream(request) {
     const manifestOffset = raw.indexOf(Buffer.from("#EXTM3U"));
     if (manifestOffset >= 0) {
       const text = raw.subarray(manifestOffset).toString("utf8");
-      const rewritten = rewriteManifest(text, upstreamUrl.href, requestUrl, context);
+      const rewritten = rewriteManifest(text, upstreamUrl.href, publicBase, context);
       return streamResponse(rewritten, "application/vnd.apple.mpegurl; charset=utf-8");
     }
 
@@ -537,7 +538,7 @@ async function handleStream(request) {
 }
 
 function buildProxiedStream(request, episode, source) {
-  return proxyUrl(request.url, {
+  return proxyUrl(getPublicBaseUrl(request), {
     episode: episode.id,
     quality: source.quality,
     audioIndex: source.audioTrack.index,
@@ -582,12 +583,13 @@ async function handleWatch(anilistId, audio, episodeNumber, request) {
   }];
 
   try {
+    const publicBase = getPublicBaseUrl(request);
     const source = await playbackSource(episode, audio, player.href);
     if (source) streams.push({
       url: buildProxiedStream(request, episode, source),
       type: "hls",
       server: source.server,
-      referer: new URL(request.url).origin + "/",
+      referer: `${publicBase}/`,
       priority: 4,
       isActive: false,
       quality: source.quality,

@@ -106,3 +106,72 @@ export function withTimeout(promiseOrFn, timeoutMs = DEFAULT_TIMEOUT_MS, label =
 
   return Promise.race([target, timeoutPromise]).finally(() => clearTimeout(timer));
 }
+
+const HTTPS_PROXY_SUFFIXES = [
+  ".up.railway.app",
+  ".onrender.com",
+  ".workers.dev",
+  ".vercel.app",
+  ".pages.dev",
+];
+
+function readHeader(req, name) {
+  if (!req) return "";
+  if (typeof req.get === "function") {
+    return String(req.get(name) || "");
+  }
+  const headers = req.headers;
+  if (!headers) return "";
+  if (typeof headers.get === "function") {
+    return String(headers.get(name) || "");
+  }
+  return String(headers[name] || headers[name.toLowerCase()] || "");
+}
+
+/**
+ * Resolves the canonical public origin (`https://domain`) from Node IncomingMessage,
+ * Express Request, or Web Fetch Request behind reverse proxies (Railway, Render, Cloudflare).
+ */
+export function getPublicBaseUrl(req, fallbackPort = 4000) {
+  const configured = String(process.env.PUBLIC_URL || "").trim().replace(/\/+$/, "");
+  if (configured) {
+    if (/^https?:\/\//i.test(configured)) return configured;
+    return `https://${configured}`;
+  }
+
+  let urlProto = "";
+  let urlHost = "";
+  if (req && typeof req.url === "string" && /^https?:\/\//i.test(req.url)) {
+    try {
+      const parsed = new URL(req.url);
+      urlProto = parsed.protocol.replace(/:$/, "").toLowerCase();
+      urlHost = parsed.host;
+    } catch {
+      // Ignore malformed request URL
+    }
+  }
+
+  const forwardedHost = readHeader(req, "x-forwarded-host").split(",")[0].trim();
+  const host = forwardedHost || readHeader(req, "host").split(",")[0].trim() || urlHost || `localhost:${fallbackPort}`;
+
+  let proto = readHeader(req, "x-forwarded-proto").split(",")[0].trim().toLowerCase();
+  if (proto !== "https" && proto !== "http") {
+    const cfVisitor = readHeader(req, "cf-visitor");
+    if (cfVisitor.includes('"https"')) {
+      proto = "https";
+    } else if (readHeader(req, "x-forwarded-ssl").trim().toLowerCase() === "on") {
+      proto = "https";
+    } else {
+      const forwarded = readHeader(req, "forwarded");
+      const protoMatch = forwarded.match(/proto=(https?)/i);
+      proto = protoMatch ? protoMatch[1].toLowerCase() : (urlProto || "http");
+    }
+  }
+
+  const hostname = host.split(":")[0].toLowerCase();
+  if (proto === "http" && HTTPS_PROXY_SUFFIXES.some((suffix) => hostname.endsWith(suffix))) {
+    proto = "https";
+  }
+
+  return `${proto}://${host}`;
+}

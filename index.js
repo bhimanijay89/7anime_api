@@ -1,6 +1,6 @@
 import { getMedia }                from "./core/anilist.js";
 import { mapAnimeIds }             from "./core/mapper.js";
-import { dedupeInflight, initHttpKeepAlive } from "./core/http.js";
+import { dedupeInflight, getPublicBaseUrl, initHttpKeepAlive } from "./core/http.js";
 import anihqHandler                from "./providers/anihq.js";
 import anikotoHandler              from "./providers/anikoto.js";
 import pahenimeHandler             from "./providers/pahenime.js";
@@ -218,8 +218,9 @@ export default {
     m = path.match(/^\/watch\/(?:pahenime|paheanime)\/(\d+)\/(sub|dub)\/(?:pahenime|paheanime)-(\d+(?:\.\d+)?)\/?$/);
     if (m) {
       const [, id, audio, ep] = m;
+      const origin = getPublicBaseUrl(request);
       return cachedWatch(
-        `watch:pahenime:${id}:${audio}:${ep}`,
+        `watch:pahenime:${origin}:${id}:${audio}:${ep}`,
         () => pahenimeHandler.fetch(request),
         SIGNED_STREAM_WATCH_TTL
       );
@@ -242,9 +243,10 @@ export default {
     m = path.match(/^\/watch\/animesalt\/(\d+)\/(sub|dub)\/animesalt-([a-z0-9-]+)\/?$/i);
     if (m) {
       const [, id, audio, ep] = m;
+      const origin = getPublicBaseUrl(request);
       const lang = (url.searchParams.get("lang") ?? "").trim().toLowerCase() || "default";
       return cachedWatch(
-        `watch:animesalt:${id}:${audio}:${ep}:${lang}`,
+        `watch:animesalt:${origin}:${id}:${audio}:${ep}:${lang}`,
         () => animesaltHandler.fetch(request),
         SIGNED_STREAM_WATCH_TTL
       );
@@ -257,15 +259,20 @@ export default {
     m = path.match(/^\/watch\/nxsha\/(\d+)\/(sub|dub)\/([^/]+)\/?$/i);
     if (m) {
       const [, id, audio, ep] = m;
+      const origin = getPublicBaseUrl(request);
       const lang = (url.searchParams.get("lang") ?? "").trim().toLowerCase() || "default";
       const tmdbId = (url.searchParams.get("tmdbId") ?? "").trim();
       const season = (url.searchParams.get("season") ?? "").trim();
       const qEp = (url.searchParams.get("ep") ?? "").trim();
       return cachedWatch(
-        `watch:nxsha:${id}:${audio}:${ep}:${lang}:${tmdbId}:${season}:${qEp}`,
+        `watch:nxsha:${origin}:${id}:${audio}:${ep}:${lang}:${tmdbId}:${season}:${qEp}`,
         () => nxshaHandler.fetch(request),
         SIGNED_STREAM_WATCH_TTL
       );
+    }
+
+    if (/^\/stream\/nxsha\//i.test(path)) {
+      return nxshaHandler.fetch(request);
     }
 
     if (path.startsWith("/watch/") || path.startsWith("/stream/")) return json({ error: "Not found" }, 404);

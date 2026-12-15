@@ -4,7 +4,7 @@ import { readFileSync, existsSync, unlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path, { dirname, join } from "node:path";
 import worker from "./index.js";
-import { initHttpKeepAlive } from "./core/http.js";
+import { initHttpKeepAlive, getPublicBaseUrl } from "./core/http.js";
 import {
   generateEpisodeMp4,
   serveMp4File,
@@ -20,19 +20,16 @@ import {
 const PORT  = Number(process.env.PORT) || 4000;
 const HOST  = process.env.HOST || "0.0.0.0";
 const BASE  = process.env.BASE_PATH ?? "";
+const TRUST_PROXY = true;
 const API_VERSION = "2.3";
 const __dir = dirname(fileURLToPath(import.meta.url));
 
 /**
- * Resolves the public origin behind Railway / reverse proxies (equivalent to trust proxy = 1)
+ * Resolves the public origin behind Railway / reverse proxies (trust proxy enabled)
  * so generated URLs inherit https:// and the external hostname cleanly.
  */
 function resolveExternalOrigin(req) {
-  const protoHeader = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
-  const proto = protoHeader === "https" || protoHeader === "http" ? protoHeader : "http";
-  const forwardedHost = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
-  const host = forwardedHost || req.headers["host"] || `localhost:${PORT}`;
-  return `${proto}://${host}`;
+  return TRUST_PROXY ? getPublicBaseUrl(req, PORT) : `http://${req.headers["host"] || `localhost:${PORT}`}`;
 }
 
 const STATIC = {

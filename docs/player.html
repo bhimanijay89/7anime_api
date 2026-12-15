@@ -656,7 +656,9 @@
   let currentHls = null;
   let stallTimer = null;
   let autoPlayState = null;
+  let manifestLoaded = false;
   const STALL_WATCHDOG_MS = 6500;
+  const COLD_MANIFEST_TIMEOUT_MS = 25000;
   const video = document.getElementById("videoElement");
   const iframe = document.getElementById("embedFrame");
   const playerBadge = document.getElementById("playerBadge");
@@ -711,11 +713,14 @@
 
   function armStallWatchdog(reasonLabel = "loading") {
     clearStallWatchdog();
-    if (!autoPlayState || autoPlayState.activeServer !== 1) return;
-    watchdogStatus.innerText = `Watchdog active (6.5s) — ${reasonLabel}`;
-    stallTimer = setTimeout(() => {
-      triggerServer1Failover(`Stalled > 6.5s (${reasonLabel})`);
-    }, STALL_WATCHDOG_MS);
+    if (!autoPlayState) return;
+    if (autoPlayState.activeServer === 1) {
+      const waitMs = manifestLoaded ? STALL_WATCHDOG_MS : COLD_MANIFEST_TIMEOUT_MS;
+      watchdogStatus.innerText = `Watchdog active (${(waitMs / 1000).toFixed(1)}s) — ${reasonLabel}`;
+      stallTimer = setTimeout(() => {
+        triggerServer1Failover(`Stalled > ${(waitMs / 1000).toFixed(1)}s (${reasonLabel})`);
+      }, waitMs);
+    }
   }
 
   video.addEventListener("playing", () => {
@@ -968,6 +973,8 @@
 
   function playStream(rawUrl, type, title, subtitles = [], options = {}) {
     const resumeTime = Number.isFinite(options.resumeTime) && options.resumeTime > 0 ? options.resumeTime : 0;
+    manifestLoaded = false;
+    clearStallWatchdog();
     const url = normalizePlayableUrl(rawUrl);
     playerTitle.innerText = title;
     playerStreamUrl.innerText = url;
@@ -1018,6 +1025,12 @@
           enableWorker: true,
           lowLatencyMode: false,
           progressive: false,
+          manifestLoadingTimeOut: 25000,
+          manifestLoadingMaxRetry: 3,
+          manifestLoadingRetryDelay: 1500,
+          levelLoadingTimeOut: 20000,
+          levelLoadingMaxRetry: 3,
+          fragLoadingTimeOut: 20000,
           xhrSetup: (xhr) => {
             xhr.withCredentials = false;
           },
@@ -1025,19 +1038,29 @@
         currentHls.loadSource(url);
         currentHls.attachMedia(video);
         currentHls.on(Hls.Events.MANIFEST_PARSED, () => {
+          manifestLoaded = true;
+          clearStallWatchdog();
           if (resumeTime > 0) {
             try { video.currentTime = resumeTime; } catch {}
           }
           video.play().catch(() => {});
         });
         currentHls.on(Hls.Events.ERROR, (event, data) => {
-          if (data.fatal) {
-            console.warn("HLS.js fatal error:", data);
-            if (autoPlayState && autoPlayState.activeServer === 1) {
-              triggerServer1Failover(`HLS fatal ${data.type || "error"}`);
-            } else {
-              playerStreamUrl.innerText = `${url} (Playback error: ${data.details || data.type})`;
+          if (!data.fatal) {
+            if (
+              data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR
+              || data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT
+            ) {
+              watchdogStatus.innerText = "Cold-starting stream manifest (retrying)...";
             }
+            return;
+          }
+          console.warn("HLS.js fatal error:", data);
+          if (autoPlayState && autoPlayState.activeServer === 1) {
+            triggerServer1Failover(`HLS fatal ${data.type || "error"}`);
+          } else {
+            playerStreamUrl.innerText = `${url} (Playback error: ${data.details || data.type})`;
+            watchdogStatus.innerText = `Playback error after retries: ${data.details || data.type}`;
           }
         });
       } else if (video.canPlayType("application/vnd.apple.mpegurl")) {

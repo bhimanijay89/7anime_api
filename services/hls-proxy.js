@@ -1,10 +1,18 @@
-import { fetchWithRetry } from "../core/http.js";
+import { dedupeInflight, fetchWithRetry, getPublicBaseUrl } from "../core/http.js";
 import { wreqFetch } from "../core/wreq.js";
 
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
 
 const BLOCKED_ASSET_RE = /\.(?:js|mjs|css|woff2?|ttf|otf|eot|svg|html?)(?:$|\?)/i;
+const manifestInflight = new Map();
+const manifestCache = new Map();
+const MANIFEST_TTL_MS = 20_000;
+
+function setBoundedManifest(key, entry) {
+  if (manifestCache.size >= 250) manifestCache.delete(manifestCache.keys().next().value);
+  manifestCache.set(key, entry);
+}
 
 function isObfuscatedMediaCdnUrl(urlObj) {
   const host = urlObj.hostname.toLowerCase();
@@ -170,7 +178,8 @@ export async function handleHlsProxy(request) {
     return jsonError("Method not allowed", 405);
   }
 
-  const reqUrl = new URL(request.url);
+  const publicOrigin = getPublicBaseUrl(request);
+  const reqUrl = new URL(request.url, publicOrigin);
   const rawTarget = reqUrl.searchParams.get("url") || "";
   const targetHref = normalizeTargetUrl(rawTarget);
   if (!targetHref) {
@@ -217,7 +226,22 @@ export async function handleHlsProxy(request) {
   const range = request.headers.get("range");
   if (range && !dropRef) headers.Range = range;
 
-  try {
+  const manifestCacheKey = `${publicOrigin}:${target.href}:${referer}:${customUa}`;
+  if (request.method === "GET" && !range) {
+    const cached = manifestCache.get(manifestCacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return new Response(cached.body, {
+        status: 200,
+        headers: corsHeaders({
+          "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+          "Cache-Control": "private, max-age=30",
+          "X-Proxy-Cache": "HIT",
+        }),
+      });
+    }
+  }
+
+  const performFetch = async () => {
     const needsWreq = target.hostname.includes("settlar.io") || target.hostname.includes("anipm");
     const upstream = needsWreq
       ? await wreqFetch(target.href, {
@@ -230,7 +254,7 @@ export async function handleHlsProxy(request) {
       : await fetchWithRetry(target.href, { method: request.method, headers, redirect: "follow" }, 8000, 1);
 
     if (!upstream.ok) {
-      return jsonError(`Upstream CDN returned HTTP ${upstream.status}`, upstream.status >= 400 ? upstream.status : 502);
+      return { errorStatus: upstream.status >= 400 ? upstream.status : 502 };
     }
 
     const isObfuscatedSegment = isObfuscatedMediaCdnUrl(target) || (fromPlaylist && !target.pathname.toLowerCase().endsWith(".m3u8"));
@@ -240,10 +264,7 @@ export async function handleHlsProxy(request) {
         : isObfuscatedSegment
           ? "video/mp2t"
           : upstream.headers.get("content-type") ?? "application/octet-stream";
-      return new Response(null, {
-        status: upstream.status,
-        headers: corsHeaders({ "Content-Type": headType }),
-      });
+      return { isHead: true, status: upstream.status, headType };
     }
 
     const rawBuf = Buffer.from(await upstream.arrayBuffer());
@@ -253,8 +274,46 @@ export async function handleHlsProxy(request) {
     const looksLikeM3u8 = text.startsWith("#EXTM3U");
 
     if (looksLikeM3u8) {
-      const rewritten = rewritePlaylist(text, upstream.url || target.href, reqUrl.origin, referer, customUa);
-      return new Response(rewritten, {
+      const rewritten = rewritePlaylist(text, upstream.url || target.href, publicOrigin, referer, customUa);
+      if (request.method === "GET" && !range) {
+        setBoundedManifest(manifestCacheKey, { body: rewritten, expiresAt: Date.now() + MANIFEST_TTL_MS });
+      }
+      return { isManifest: true, body: rewritten };
+    }
+
+    const passthroughHeaders = {};
+    for (const h of ["content-range", "accept-ranges", "etag", "last-modified"]) {
+      const v = upstream.headers.get(h);
+      if (v) passthroughHeaders[h] = v;
+    }
+    return {
+      isManifest: false,
+      status: upstream.status,
+      buf,
+      text,
+      upstreamType,
+      isObfuscatedSegment,
+      passthroughHeaders,
+    };
+  };
+
+  try {
+    const isLikelyManifest = request.method === "GET" && !range && !fromPlaylist;
+    const result = isLikelyManifest
+      ? await dedupeInflight(manifestInflight, `hls:${manifestCacheKey}`, performFetch)
+      : await performFetch();
+
+    if (result.errorStatus) {
+      return jsonError(`Upstream CDN returned HTTP ${result.errorStatus}`, result.errorStatus);
+    }
+    if (result.isHead) {
+      return new Response(null, {
+        status: result.status,
+        headers: corsHeaders({ "Content-Type": result.headType }),
+      });
+    }
+    if (result.isManifest) {
+      return new Response(result.body, {
         status: 200,
         headers: corsHeaders({
           "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
@@ -263,6 +322,7 @@ export async function handleHlsProxy(request) {
       });
     }
 
+    const { buf, text, upstreamType, isObfuscatedSegment, passthroughHeaders } = result;
     const looksLikeTs = isTransportStream(buf)
       || buf[0] === 0x47
       || (isObfuscatedSegment && buf.length > 0 && !text.startsWith("<") && !text.startsWith("{"));
@@ -281,14 +341,26 @@ export async function handleHlsProxy(request) {
     const outHeaders = corsHeaders({
       "Content-Type": contentType,
       "Cache-Control": "private, max-age=60",
+      ...passthroughHeaders,
     });
-    for (const h of ["content-range", "accept-ranges", "etag", "last-modified"]) {
-      const v = upstream.headers.get(h);
-      if (v) outHeaders[h] = v;
-    }
 
-    return new Response(buf, { status: upstream.status, headers: outHeaders });
+    return new Response(buf, { status: result.status, headers: outHeaders });
   } catch (err) {
     return jsonError(`HLS proxy failed: ${err.message}`, err.status ?? 502);
   }
+}
+
+/**
+ * Non-blocking background pre-warmer for an already built `/proxy/hls?...` URL.
+ */
+export function prewarmHlsProxyUrl(proxyUrl) {
+  if (!proxyUrl || typeof proxyUrl !== "string") return;
+  setImmediate(() => {
+    try {
+      const req = new Request(proxyUrl, { method: "GET" });
+      handleHlsProxy(req).catch(() => {});
+    } catch {
+      // Ignore invalid proxy URLs during background prewarm
+    }
+  });
 }

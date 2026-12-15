@@ -1,5 +1,5 @@
 import { getMedia } from "../core/anilist.js";
-import { dedupeInflight, fetchWithTimeout, withTimeout } from "../core/http.js";
+import { dedupeInflight, fetchWithTimeout, getPublicBaseUrl, withTimeout } from "../core/http.js";
 import { getAsync, setAsync, isFresh } from "../core/smartcache.js";
 import { wreqFetch } from "../core/wreq.js";
 import { findVideoExtractor } from "../extractors/index.js";
@@ -503,12 +503,12 @@ async function resolveProviderDownloads(provider, anilistId, category, episodeTo
  * - GET /api/download (unified fallback)
  */
 export async function resolveEpisodeDownloads(request, routeProvider = null) {
-  const url = new URL(request.url);
-  const origin = url.origin;
+  const origin = getPublicBaseUrl(request);
+  const url = new URL(request.url, origin);
   const parsed = parseDownloadParams(url, routeProvider);
   const { anilistId, provider, category, episodeToken, server, lang } = parsed;
 
-  const cacheKey = `dl:v1:${provider || "unified"}:${anilistId}:${category}:${episodeToken}:${server.toLowerCase() || "all"}:${lang.toLowerCase() || "default"}`;
+  const cacheKey = `dl:v1:${origin}:${provider || "unified"}:${anilistId}:${category}:${episodeToken}:${server.toLowerCase() || "all"}:${lang.toLowerCase() || "default"}`;
   const cached = await getAsync(cacheKey);
   if (cached && isFresh(cached)) return cached.data;
 
