@@ -45,26 +45,26 @@ const MANIFEST_CACHE_TTL = 20_000;
 const BLOCKED_MEDIA_ASSET_RE = /\.(?:js|mjs|css|woff2?|ttf|otf|eot|svg|html?)(?:$|\?)/i;
 
 const LANGUAGE_INFO = {
-  hin: { code: "hin", name: "Hindi" },
-  jpn: { code: "jpn", name: "Japanese" },
-  eng: { code: "eng", name: "English" },
-  tam: { code: "tam", name: "Tamil" },
-  tel: { code: "tel", name: "Telugu" },
-  mal: { code: "mal", name: "Malayalam" },
-  kan: { code: "kan", name: "Kannada" },
-  ben: { code: "ben", name: "Bengali" },
-  mar: { code: "mar", name: "Marathi" },
-  kor: { code: "kor", name: "Korean" },
-  zho: { code: "zho", name: "Chinese" },
-  spa: { code: "spa", name: "Spanish" },
-  fre: { code: "fra", name: "French" },
-  fra: { code: "fra", name: "French" },
-  deu: { code: "deu", name: "German" },
-  por: { code: "por", name: "Portuguese" },
-  ita: { code: "ita", name: "Italian" },
-  rus: { code: "rus", name: "Russian" },
-  ara: { code: "ara", name: "Arabic" },
-  ind: { code: "ind", name: "Indonesian" },
+  hin: { code: "hin", label: "Hindi", name: "Hindi" },
+  jpn: { code: "jpn", label: "Japanese", name: "Japanese" },
+  eng: { code: "eng", label: "English", name: "English" },
+  tam: { code: "tam", label: "Tamil", name: "Tamil" },
+  tel: { code: "tel", label: "Telugu", name: "Telugu" },
+  mal: { code: "mal", label: "Malayalam", name: "Malayalam" },
+  kan: { code: "kan", label: "Kannada", name: "Kannada" },
+  ben: { code: "ben", label: "Bengali", name: "Bengali" },
+  mar: { code: "mar", label: "Marathi", name: "Marathi" },
+  kor: { code: "kor", label: "Korean", name: "Korean" },
+  zho: { code: "zho", label: "Chinese", name: "Chinese" },
+  spa: { code: "spa", label: "Spanish", name: "Spanish" },
+  fre: { code: "fra", label: "French", name: "French" },
+  fra: { code: "fra", label: "French", name: "French" },
+  deu: { code: "deu", label: "German", name: "German" },
+  por: { code: "por", label: "Portuguese", name: "Portuguese" },
+  ita: { code: "ita", label: "Italian", name: "Italian" },
+  rus: { code: "rus", label: "Russian", name: "Russian" },
+  ara: { code: "ara", label: "Arabic", name: "Arabic" },
+  ind: { code: "ind", label: "Indonesian", name: "Indonesian" },
 };
 
 const LANGUAGE_ALIASES = {
@@ -107,12 +107,13 @@ function normalizeLanguageEntry(rawCode, rawName) {
   const code = fromCode || fromName || null;
   const known = code ? LANGUAGE_INFO[code] : null;
   const cleanName = String(rawName ?? "").trim();
-  const name = cleanName && cleanName.toLowerCase() !== code
+  const label = cleanName && cleanName.toLowerCase() !== code
     ? cleanName
-    : known?.name ?? (cleanName || (code ? code.toUpperCase() : "Unknown"));
+    : known?.label ?? known?.name ?? (cleanName || (code ? code.toUpperCase() : "Unknown"));
   return {
-    name,
-    code: code || name.toLowerCase().replace(/[^a-z0-9]+/g, ""),
+    code: code || label.toLowerCase().replace(/[^a-z0-9]+/g, ""),
+    label,
+    name: label,
   };
 }
 
@@ -1382,7 +1383,7 @@ async function tryExtractSecondaryMirrors(frames, pageUrl, audio, preferredCode)
   return results;
 }
 
-async function handleWatch(request, anilistId, audio, slug) {
+async function handleWatch(request, anilistId, audio, slugOrNumber) {
   if (audio !== "sub" && audio !== "dub") return json({ error: "audio must be sub or dub" }, 400);
   const publicBase = getPublicBaseUrl(request);
   const requestUrl = new URL(request.url, publicBase);
@@ -1390,8 +1391,12 @@ async function handleWatch(request, anilistId, audio, slug) {
 
   const media = await getMedia(anilistId);
   const series = await resolveSeries(anilistId, { media });
-  const episode = series.episodes.find((item) => item.slug === slug);
-  if (!episode) return json({ error: `AnimeSalt episode ${slug} does not match AniList ${anilistId}` }, 404);
+  const rawToken = String(slugOrNumber ?? "").trim().replace(/^animesalt-/i, "");
+  const episode = /^\d+(?:\.\d+)?$/.test(rawToken)
+    ? series.episodes.find((item) => Number(item.number) === Number(rawToken))
+    : series.episodes.find((item) => item.slug === rawToken);
+  if (!episode) return json({ error: `AnimeSalt episode ${slugOrNumber} does not match AniList ${anilistId}` }, 404);
+  const slug = episode.slug;
   const page = await episodePage(slug);
   const frames = parseServerFrames(page.html);
   let ravok;
@@ -1580,7 +1585,7 @@ export default {
       }
     }
 
-    const watchMatch = url.pathname.match(/^\/watch\/animesalt\/(\d+)\/(sub|dub)\/animesalt-([a-z0-9-]+)\/?$/i);
+    const watchMatch = url.pathname.match(/^\/watch\/animesalt\/(\d+)\/(sub|dub)\/(?:animesalt-)?([a-z0-9-]+)\/?$/i);
     try {
       if (watchMatch) return await handleWatch(request, watchMatch[1], watchMatch[2], watchMatch[3]);
       const episodesMatch = url.pathname.match(/^\/episodes\/animesalt\/(\d+)\/?$/i);

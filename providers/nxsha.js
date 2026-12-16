@@ -14,19 +14,19 @@ const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
 
 const LANGUAGE_INFO = {
-  hin: { code: "hin", name: "Hindi" },
-  jpn: { code: "jpn", name: "Japanese" },
-  eng: { code: "eng", name: "English" },
-  tam: { code: "tam", name: "Tamil" },
-  tel: { code: "tel", name: "Telugu" },
-  ben: { code: "ben", name: "Bengali" },
-  mal: { code: "mal", name: "Malayalam" },
-  kan: { code: "kan", name: "Kannada" },
-  mar: { code: "mar", name: "Marathi" },
-  kor: { code: "kor", name: "Korean" },
-  fra: { code: "fra", name: "French" },
-  spa: { code: "spa", name: "Spanish" },
-  multi: { code: "multi", name: "Multi-Audio" },
+  hin: { code: "hin", label: "Hindi", name: "Hindi" },
+  jpn: { code: "jpn", label: "Japanese", name: "Japanese" },
+  eng: { code: "eng", label: "English", name: "English" },
+  tam: { code: "tam", label: "Tamil", name: "Tamil" },
+  tel: { code: "tel", label: "Telugu", name: "Telugu" },
+  ben: { code: "ben", label: "Bengali", name: "Bengali" },
+  mal: { code: "mal", label: "Malayalam", name: "Malayalam" },
+  kan: { code: "kan", label: "Kannada", name: "Kannada" },
+  mar: { code: "mar", label: "Marathi", name: "Marathi" },
+  kor: { code: "kor", label: "Korean", name: "Korean" },
+  fra: { code: "fra", label: "French", name: "French" },
+  spa: { code: "spa", label: "Spanish", name: "Spanish" },
+  multi: { code: "multi", label: "Multi-Audio", name: "Multi-Audio" },
 };
 
 const LANGUAGE_PATTERNS = [
@@ -400,10 +400,11 @@ function buildAvailableLanguages(items) {
   for (const item of items) {
     if (!item.languageCode || item.languageCode === "multi" || seen.has(item.languageCode)) continue;
     seen.add(item.languageCode);
-    list.push(LANGUAGE_INFO[item.languageCode] ?? { code: item.languageCode, name: item.language || item.languageCode.toUpperCase() });
+    const label = LANGUAGE_INFO[item.languageCode]?.label || item.language || item.languageCode.toUpperCase();
+    list.push({ code: item.languageCode, label, name: label });
   }
-  // Prefer Hindi first, then Japanese, English, Tamil, Telugu
-  const order = { hin: 0, jpn: 1, eng: 2, tam: 3, tel: 4 };
+  // Prefer Hindi first, then Japanese, Tamil, Telugu, English
+  const order = { hin: 0, jpn: 1, tam: 2, tel: 3, eng: 4 };
   list.sort((a, b) => (order[a.code] ?? 99) - (order[b.code] ?? 99));
   return list;
 }
@@ -480,6 +481,44 @@ export async function getEpisodes(anilistId, ctx = {}) {
   };
 }
 
+async function extractWithSeasonFallback(mapping, episode) {
+  const targetEp = mapping.episode ?? episode;
+  if (!mapping.fallbackTarget) {
+    const res = await extractNxshaSources(mapping.tmdbId, mapping.type, mapping.season, targetEp, mapping.imdbId);
+    return res.items || [];
+  }
+
+  const [primaryRes, fallbackRes] = await Promise.allSettled([
+    extractNxshaSources(mapping.tmdbId, mapping.type, mapping.season, targetEp, mapping.imdbId),
+    withTimeout(
+      () => extractNxshaSources(
+        mapping.tmdbId,
+        mapping.type,
+        mapping.fallbackTarget.season,
+        mapping.fallbackTarget.episode,
+        mapping.imdbId
+      ),
+      10_000,
+      "nxsha fallback season"
+    ),
+  ]);
+
+  const items = primaryRes.status === "fulfilled" ? [...(primaryRes.value?.items || [])] : [];
+  if (fallbackRes.status === "fulfilled") {
+    const seenUrls = new Set(items.map((x) => x.url));
+    for (const it of fallbackRes.value?.items || []) {
+      if (it?.url && !seenUrls.has(it.url)) {
+        seenUrls.add(it.url);
+        items.push(it);
+      }
+    }
+  }
+  if (!items.length && primaryRes.status === "rejected") {
+    throw primaryRes.reason;
+  }
+  return items;
+}
+
 async function handleWatch(request, rawAnilistId, rawAudio, rawEpToken) {
   const audio = String(rawAudio || "sub").toLowerCase();
   if (audio !== "sub" && audio !== "dub") {
@@ -499,25 +538,20 @@ async function handleWatch(request, rawAnilistId, rawAudio, rawEpToken) {
   const effectiveSeason = qSeason || (seasonFromToken ? String(seasonFromToken) : "");
 
   const mapping = await resolveTmdbMapping(rawAnilistId, {
+    absoluteEpisode: episode,
     tmdbId: effectiveTmdb,
     season: effectiveSeason,
     type: qType,
   });
 
-  const { items } = await extractNxshaSources(
-    mapping.tmdbId,
-    mapping.type,
-    mapping.season,
-    episode,
-    mapping.imdbId
-  );
+  const items = await extractWithSeasonFallback(mapping, episode);
 
   const availableLanguages = buildAvailableLanguages(items);
   const defaultLanguage = pickDefaultLangCode(availableLanguages, requestedLang, audio) || "hin";
   const defaultLanguageInfo = availableLanguages.find((l) => l.code === defaultLanguage)
     ?? LANGUAGE_INFO[defaultLanguage]
     ?? availableLanguages[0]
-    ?? { code: "hin", name: "Hindi" };
+    ?? { code: "hin", label: "Hindi", name: "Hindi" };
 
   // Build stream entries with proxied HLS URLs and pick the best active stream
   const enriched = items
@@ -577,14 +611,15 @@ async function handleWatch(request, rawAnilistId, rawAudio, rawEpToken) {
 
   return nxshaJson({
     anilistId: mapping.anilistId ?? Number(mapping.tmdbId),
-    episode,
-    providerEpisode: episode,
+    episode: mapping.absoluteEpisode ?? episode,
+    providerEpisode: mapping.episode ?? episode,
     audio,
     tmdb: {
       id: Number(mapping.tmdbId),
       type: mapping.type,
       season: mapping.season,
-      episode,
+      episode: mapping.episode ?? episode,
+      ...(mapping.fallbackTarget ? { fallback: mapping.fallbackTarget } : {}),
     },
     defaultLanguage,
     defaultLanguageInfo,
@@ -612,17 +647,12 @@ async function handleStream(request, rawAnilistId, rawAudio, rawEpToken) {
 
   const target = await dedupeInflight(nxshaStreamInflight, dedupeKey, async () => {
     const mapping = await resolveTmdbMapping(rawAnilistId, {
+      absoluteEpisode: episode,
       tmdbId: effectiveTmdb,
       season: effectiveSeason,
       type: qType,
     });
-    const { items } = await extractNxshaSources(
-      mapping.tmdbId,
-      mapping.type,
-      mapping.season,
-      episode,
-      mapping.imdbId
-    );
+    const items = await extractWithSeasonFallback(mapping, episode);
     const availableLanguages = buildAvailableLanguages(items);
     const defaultLang = pickDefaultLangCode(availableLanguages, requestedLang, String(rawAudio || "sub").toLowerCase()) || "hin";
     const hlsItems = items.filter((x) => x.type === "hls");

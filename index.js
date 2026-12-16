@@ -240,7 +240,7 @@ export default {
       );
     }
 
-    m = path.match(/^\/watch\/animesalt\/(\d+)\/(sub|dub)\/animesalt-([a-z0-9-]+)\/?$/i);
+    m = path.match(/^\/watch\/animesalt\/(\d+)\/(sub|dub)\/(?:animesalt-)?([a-z0-9-]+)\/?$/i);
     if (m) {
       const [, id, audio, ep] = m;
       const origin = getPublicBaseUrl(request);

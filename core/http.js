@@ -25,8 +25,8 @@ export function initHttpKeepAlive() {
         keepAliveTimeout: 30_000,
         keepAliveMaxTimeout: 60_000,
         connect: { timeout: 7_000 },
-        headersTimeout: 8_000,
-        bodyTimeout: 10_000,
+        headersTimeout: 30_000,
+        bodyTimeout: 30_000,
       });
       setGlobalDispatcher(agent);
       return true;
