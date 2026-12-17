@@ -106,6 +106,10 @@ async function handleDownload(req, res) {
     const serverNum = (parsedUrl.searchParams.get("server") || "").trim();
     const multiLang = (parsedUrl.searchParams.get("multiLang") || "").trim();
     const titleParam = (parsedUrl.searchParams.get("title") || "").trim();
+    const tmdbId = (parsedUrl.searchParams.get("tmdbId") || "").trim();
+    const imdbId = (parsedUrl.searchParams.get("imdbId") || parsedUrl.searchParams.get("imdb_id") || "").trim();
+    const season = (parsedUrl.searchParams.get("season") || "").trim();
+    const mediaType = (parsedUrl.searchParams.get("type") || "").trim().toLowerCase();
     const lang = parsedUrl.searchParams.get("lang") || ((serverNum === "2" || serverNum === "3" || provider === "animesalt" || provider === "nxsha") ? "hin" : "");
     const quality = (parsedUrl.searchParams.get("quality") || "720p").trim().toLowerCase();
     const mode = (parsedUrl.searchParams.get("mode") || "").trim().toLowerCase();
@@ -121,23 +125,38 @@ async function handleDownload(req, res) {
       if (routeMatch[3]) audio = routeMatch[3];
     }
 
+    const isServer3Direct = serverNum === "3" || provider === "nxsha";
+    if (isServer3Direct && !tmdbId && !imdbId && !streamUrl) {
+      res.writeHead(400, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" });
+      return res.end(JSON.stringify({ ok: false, success: false, error: "Nxsha (server=3) requires tmdbId or imdbId" }));
+    }
+
     // Async JSON job polling mode (?mode=json) prevents Railway 60s edge timeouts during segment fetch
-    if (anilistId && mode === "json") {
+    if ((anilistId || (isServer3Direct && (tmdbId || imdbId))) && mode === "json") {
+      const targetKeyId = anilistId || tmdbId || imdbId;
       const job = await startOrPollDownloadJob(anilistId, episode, audio, {
         server: serverNum,
         preferredProvider: provider,
         lang,
         multiLang,
         title: titleParam,
+        tmdbId,
+        imdbId,
+        season,
+        mediaType,
         quality,
         fresh: parsedUrl.searchParams.get("fresh") === "1",
         baseUrl: `http://127.0.0.1:${PORT}`,
       });
 
       const publicOrigin = resolveExternalOrigin(req);
-      const outputFilename = formatDownloadFilename(job.result || { animeTitle: job.animeTitle || titleParam, lang, quality }, anilistId, episode, lang, filename);
+      const outputFilename = formatDownloadFilename(job.result || { animeTitle: job.animeTitle || titleParam, lang, quality }, targetKeyId, episode, lang, filename);
       const dlObj = new URL("/download", publicOrigin);
-      dlObj.searchParams.set("anilistId", String(anilistId));
+      if (anilistId) dlObj.searchParams.set("anilistId", String(anilistId));
+      if (tmdbId) dlObj.searchParams.set("tmdbId", String(tmdbId));
+      if (imdbId) dlObj.searchParams.set("imdbId", String(imdbId));
+      if (season) dlObj.searchParams.set("season", String(season));
+      if (mediaType) dlObj.searchParams.set("type", mediaType);
       dlObj.searchParams.set("episode", String(episode));
       dlObj.searchParams.set("audio", audio);
       if (serverNum) dlObj.searchParams.set("server", serverNum);
@@ -176,12 +195,13 @@ async function handleDownload(req, res) {
       }));
     }
 
-    // Mode 1: Smart Provider Download with Fallback (when anilistId is present)
-    if (anilistId) {
+    // Mode 1: Smart Provider Download with Fallback (when anilistId or server=3 tmdbId/imdbId is present)
+    if (anilistId || (isServer3Direct && (tmdbId || imdbId))) {
+      const targetKeyId = anilistId || tmdbId || imdbId;
       const abortController = new AbortController();
       req.on("close", () => abortController.abort());
 
-      console.log(`[Server] Initiating smart MP4 download for AniList: ${anilistId}, Ep: ${episode}, Audio: ${audio}, Server: ${serverNum || "auto"}, Lang: ${lang || "default"}, Quality: ${quality}, Preferred: ${provider || "pool default"}`);
+      console.log(`[Server] Initiating smart MP4 download for ID: ${targetKeyId}, Ep: ${episode}, Audio: ${audio}, Server: ${serverNum || "auto"}, Lang: ${lang || "default"}, Quality: ${quality}, Preferred: ${provider || "pool default"}`);
 
       const result = await resolveOrAwaitEpisodeMp4(anilistId, episode, audio, {
         server: serverNum,
@@ -189,13 +209,17 @@ async function handleDownload(req, res) {
         lang,
         multiLang,
         title: titleParam,
+        tmdbId,
+        imdbId,
+        season,
+        mediaType,
         quality,
         fresh: parsedUrl.searchParams.get("fresh") === "1",
         signal: abortController.signal,
         baseUrl: `http://127.0.0.1:${PORT}`
       });
 
-      const outputFilename = formatDownloadFilename(result, anilistId, episode, lang, filename);
+      const outputFilename = formatDownloadFilename(result, targetKeyId, episode, lang, filename);
       return serveMp4File(req, res, result.filePath, outputFilename);
     }
 

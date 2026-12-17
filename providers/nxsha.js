@@ -1,11 +1,10 @@
 import crypto from "node:crypto";
-import { dedupeInflight, fetchWithRetry, fetchWithTimeout, getPublicBaseUrl, withTimeout } from "../core/http.js";
+import { dedupeInflight, fetchWithRetry, fetchWithTimeout, getPublicBaseUrl } from "../core/http.js";
 import { episodeMeta } from "../core/new-provider-utils.js";
 import { getAsync, isFresh, setAsync } from "../core/smartcache.js";
 import { buildHlsProxyUrl, handleHlsProxy, prewarmHlsProxyUrl } from "../services/hls-proxy.js";
-import { resolveTmdbMapping, TMDB_MAP_TTL } from "../services/tmdb-mapper.js";
 
-export const NXSHA_STATIC_TTL = TMDB_MAP_TTL; // 345,600s (4 days)
+export const NXSHA_STATIC_TTL = 4 * 24 * 60 * 60 * 1000; // 345,600s (4 days)
 const NXSHA_SOURCE_TTL = 120_000; // 120s for upstream server/source links
 
 const API_BASES = ["https://nxsha.space", "https://web.nxsha.app"];
@@ -434,24 +433,91 @@ function parseWatchToken(rawToken, queryEp = "") {
   return { episode: Number.isFinite(epNum) && epNum > 0 ? epNum : 1, tmdbFromToken: null, seasonFromToken: null };
 }
 
-export async function getEpisodes(anilistId, ctx = {}) {
-  const mapping = await resolveTmdbMapping(anilistId, {
-    media: ctx.media,
+const imdbLookupMem = new Map();
+const imdbLookupInflight = new Map();
+
+async function lookupTmdbFromImdb(imdbId, mediaType = "tv") {
+  const cleanImdb = String(imdbId || "").trim().toLowerCase();
+  if (!/^tt\d+$/.test(cleanImdb)) return null;
+
+  const cacheKey = `nxsha:imdb:${mediaType}:${cleanImdb}`;
+  const mem = imdbLookupMem.get(cacheKey);
+  if (mem && mem.expiresAt > Date.now()) return mem.data;
+
+  const cached = await getAsync(cacheKey);
+  if (cached && isFresh(cached) && cached.data?.tmdbId) {
+    setBounded(imdbLookupMem, cacheKey, cached.data, NXSHA_STATIC_TTL);
+    return cached.data;
+  }
+
+  return dedupeInflight(imdbLookupInflight, cacheKey, async () => {
+    const cinType = mediaType === "movie" ? "movie" : "series";
+    const cinUrl = `https://v3-cinemeta.strem.io/meta/${cinType}/${cleanImdb}.json`;
+    const res = await fetchWithTimeout(cinUrl, { headers: { Accept: "application/json" } }, 4000).catch(() => null);
+    if (!res?.ok) return null;
+    const json = await res.json().catch(() => null);
+    const rawTmdb = json?.meta?.moviedb_id ?? json?.meta?.tmdb_id ?? null;
+    if (!rawTmdb || !/^\d+$/.test(String(rawTmdb))) return null;
+    const info = { tmdbId: String(rawTmdb), title: json?.meta?.name || null };
+    setBounded(imdbLookupMem, cacheKey, info, NXSHA_STATIC_TTL);
+    await setAsync(cacheKey, info, NXSHA_STATIC_TTL);
+    return info;
+  });
+}
+
+async function resolveDirectTarget(rawRouteId = "", query = {}, epToken = "") {
+  const { episode: tokenEp, tmdbFromToken, seasonFromToken } = parseWatchToken(epToken, query.ep);
+  const rawId = decodeURIComponent(String(rawRouteId || "").trim());
+  const routeImdb = /^tt\d+$/i.test(rawId) ? rawId.toLowerCase() : "";
+  const routeTmdb = /^\d+$/.test(rawId) && Number(rawId) > 0 ? rawId : "";
+
+  let tmdbId = String(query.tmdbId || tmdbFromToken || routeTmdb || "").trim();
+  if (!/^\d+$/.test(tmdbId) || Number(tmdbId) <= 0) tmdbId = "";
+  const imdbId = String(query.imdbId || routeImdb || "").trim().toLowerCase();
+  const validImdb = /^tt\d+$/i.test(imdbId) ? imdbId : "";
+
+  if (!tmdbId && !validImdb) {
+    throw Object.assign(new Error("Nxsha (server=3) requires tmdbId or imdbId"), { status: 400 });
+  }
+
+  const rawType = String(query.type || "").trim().toLowerCase();
+  const mediaType = rawType === "movie" ? "movie" : "tv";
+  const parsedSeason = Number(query.season || seasonFromToken || 1);
+  const season = mediaType === "movie" ? 1 : (Number.isFinite(parsedSeason) && parsedSeason > 0 ? Math.floor(parsedSeason) : 1);
+  const episode = Number.isFinite(tokenEp) && tokenEp > 0 ? Math.floor(tokenEp) : 1;
+
+  let title = null;
+  if (!tmdbId && validImdb) {
+    const looked = await lookupTmdbFromImdb(validImdb, mediaType);
+    if (looked?.tmdbId) {
+      tmdbId = looked.tmdbId;
+      title = looked.title;
+    }
+  }
+
+  return { tmdbId, imdbId: validImdb, mediaType, season, episode, title };
+}
+
+export async function getEpisodes(rawId, ctx = {}) {
+  const target = await resolveDirectTarget(rawId, {
     tmdbId: ctx.tmdbId,
+    imdbId: ctx.imdbId,
     season: ctx.season,
     type: ctx.type,
+    ep: ctx.ep,
   });
 
   const requestedEp = Number(ctx.ep) || 0;
-  const count = Math.max(1, mapping.episodeCount || requestedEp || 24);
+  const count = Math.max(1, requestedEp || 24);
   const sub = [];
   const dub = [];
+  const idTarget = target.tmdbId || target.imdbId;
 
   for (let n = 1; n <= count; n++) {
     const meta = episodeMeta(n, ctx);
     const base = {
       number: n,
-      sourceNumber: `${mapping.season}x${n}`,
+      sourceNumber: `${target.season}x${n}`,
       title: meta.title ?? `Episode ${n}`,
       duration: meta.duration,
       filler: meta.filler,
@@ -460,91 +526,58 @@ export async function getEpisodes(anilistId, ctx = {}) {
       image: meta.image ?? null,
       airDate: meta.airDate,
     };
-    const epSlug = `nxsha-${mapping.tmdbId}-${mapping.season}x${n}`;
-    const idTarget = mapping.anilistId || Number(mapping.tmdbId);
-    sub.push({ id: `watch/nxsha/${idTarget}/sub/${epSlug}`, ...base, audio: "sub" });
-    dub.push({ id: `watch/nxsha/${idTarget}/dub/${epSlug}`, ...base, audio: "dub" });
+    const epSlug = target.tmdbId ? `nxsha-${target.tmdbId}-${target.season}x${n}` : `${n}`;
+    sub.push({ id: `watch/nxsha/${idTarget}/sub/${epSlug}?season=${target.season}&type=${target.mediaType}`, ...base, audio: "sub" });
+    dub.push({ id: `watch/nxsha/${idTarget}/dub/${epSlug}?season=${target.season}&type=${target.mediaType}`, ...base, audio: "dub" });
   }
 
   return {
     meta: {
-      id: mapping.tmdbId,
-      tmdbId: Number(mapping.tmdbId),
-      mediaType: mapping.type,
-      season: mapping.season,
-      title: mapping.title,
+      id: idTarget,
+      tmdbId: target.tmdbId ? Number(target.tmdbId) : null,
+      imdbId: target.imdbId || null,
+      mediaType: target.mediaType,
+      season: target.season,
+      title: target.title || `TMDB ${idTarget}`,
       source: "nxsha",
-      numbering: mapping.source === "direct-query" ? "direct-tmdb" : "tmdb-mapped",
+      numbering: "direct-tmdb",
       defaultLanguage: "hin",
     },
     episodes: { sub, dub },
   };
 }
 
-async function extractWithSeasonFallback(mapping, episode) {
-  const targetEp = mapping.episode ?? episode;
-  if (!mapping.fallbackTarget) {
-    const res = await extractNxshaSources(mapping.tmdbId, mapping.type, mapping.season, targetEp, mapping.imdbId);
-    return res.items || [];
-  }
-
-  const [primaryRes, fallbackRes] = await Promise.allSettled([
-    extractNxshaSources(mapping.tmdbId, mapping.type, mapping.season, targetEp, mapping.imdbId),
-    withTimeout(
-      () => extractNxshaSources(
-        mapping.tmdbId,
-        mapping.type,
-        mapping.fallbackTarget.season,
-        mapping.fallbackTarget.episode,
-        mapping.imdbId
-      ),
-      10_000,
-      "nxsha fallback season"
-    ),
-  ]);
-
-  const items = primaryRes.status === "fulfilled" ? [...(primaryRes.value?.items || [])] : [];
-  if (fallbackRes.status === "fulfilled") {
-    const seenUrls = new Set(items.map((x) => x.url));
-    for (const it of fallbackRes.value?.items || []) {
-      if (it?.url && !seenUrls.has(it.url)) {
-        seenUrls.add(it.url);
-        items.push(it);
-      }
-    }
-  }
-  if (!items.length && primaryRes.status === "rejected") {
-    throw primaryRes.reason;
-  }
-  return items;
-}
-
-async function handleWatch(request, rawAnilistId, rawAudio, rawEpToken) {
+async function handleWatch(request, rawId, rawAudio, rawEpToken) {
   const audio = String(rawAudio || "sub").toLowerCase();
   if (audio !== "sub" && audio !== "dub") {
-    return nxshaJson({ success: false, error: "audio must be sub or dub" }, 400);
+    return nxshaJson({ ok: false, success: false, error: "audio must be sub or dub" }, 400);
   }
 
   const origin = getPublicBaseUrl(request);
   const reqUrl = new URL(request.url, origin);
   const qTmdbId = (reqUrl.searchParams.get("tmdbId") || "").trim();
+  const qImdbId = (reqUrl.searchParams.get("imdbId") || reqUrl.searchParams.get("imdb_id") || "").trim();
   const qSeason = (reqUrl.searchParams.get("season") || "").trim();
   const qEp = (reqUrl.searchParams.get("ep") || reqUrl.searchParams.get("episode") || "").trim();
   const qType = (reqUrl.searchParams.get("type") || "").trim();
   const requestedLang = (reqUrl.searchParams.get("lang") || "").trim();
 
-  const { episode, tmdbFromToken, seasonFromToken } = parseWatchToken(rawEpToken, qEp);
-  const effectiveTmdb = qTmdbId || tmdbFromToken || "";
-  const effectiveSeason = qSeason || (seasonFromToken ? String(seasonFromToken) : "");
-
-  const mapping = await resolveTmdbMapping(rawAnilistId, {
-    absoluteEpisode: episode,
-    tmdbId: effectiveTmdb,
-    season: effectiveSeason,
+  const target = await resolveDirectTarget(rawId, {
+    tmdbId: qTmdbId,
+    imdbId: qImdbId,
+    season: qSeason,
+    ep: qEp,
     type: qType,
-  });
+  }, rawEpToken);
 
-  const items = await extractWithSeasonFallback(mapping, episode);
+  const resolved = await extractNxshaSources(
+    target.tmdbId || "",
+    target.mediaType,
+    target.season,
+    target.episode,
+    target.imdbId || ""
+  );
+  const items = resolved.items || [];
 
   const availableLanguages = buildAvailableLanguages(items);
   const defaultLanguage = pickDefaultLangCode(availableLanguages, requestedLang, audio) || "hin";
@@ -597,9 +630,14 @@ async function handleWatch(request, rawAnilistId, rawAudio, rawEpToken) {
       proxiedUrl: item.proxiedUrl,
       upstreamUrl: item.url,
       type: item.type,
-      server: item.server,
+      provider: "nxsha",
+      server: 3,
+      serverName: item.server,
+      audio,
+      lang: item.languageCode || defaultLanguage || null,
       quality: item.quality,
       referer: item.referer,
+      isM3U8: item.type === "hls",
       priority: item === activeItem ? 5 : (item.type === "hls" ? 4 : 3),
       isActive: isCurrentActive,
       ...(item.language ? { language: item.language, languageCode: item.languageCode } : {}),
@@ -610,16 +648,22 @@ async function handleWatch(request, rawAnilistId, rawAudio, rawEpToken) {
   });
 
   return nxshaJson({
-    anilistId: mapping.anilistId ?? Number(mapping.tmdbId),
-    episode: mapping.absoluteEpisode ?? episode,
-    providerEpisode: mapping.episode ?? episode,
+    ok: true,
+    success: true,
+    server: 3,
+    provider: "nxsha",
+    tmdbId: target.tmdbId ? Number(target.tmdbId) : null,
+    imdbId: target.imdbId || null,
+    episode: target.episode,
+    providerEpisode: target.episode,
     audio,
+    ...(target.title ? { title: target.title } : {}),
     tmdb: {
-      id: Number(mapping.tmdbId),
-      type: mapping.type,
-      season: mapping.season,
-      episode: mapping.episode ?? episode,
-      ...(mapping.fallbackTarget ? { fallback: mapping.fallbackTarget } : {}),
+      id: target.tmdbId ? Number(target.tmdbId) : null,
+      ...(target.imdbId ? { imdbId: target.imdbId } : {}),
+      type: target.mediaType,
+      season: target.season,
+      episode: target.episode,
     },
     defaultLanguage,
     defaultLanguageInfo,
@@ -631,28 +675,35 @@ async function handleWatch(request, rawAnilistId, rawAudio, rawEpToken) {
 
 const nxshaStreamInflight = new Map();
 
-async function handleStream(request, rawAnilistId, rawAudio, rawEpToken) {
+async function handleStream(request, rawId, rawAudio, rawEpToken) {
   const origin = getPublicBaseUrl(request);
   const reqUrl = new URL(request.url, origin);
   const requestedLang = (reqUrl.searchParams.get("lang") || "").trim();
   const qTmdbId = (reqUrl.searchParams.get("tmdbId") || "").trim();
+  const qImdbId = (reqUrl.searchParams.get("imdbId") || reqUrl.searchParams.get("imdb_id") || "").trim();
   const qSeason = (reqUrl.searchParams.get("season") || "").trim();
   const qEp = (reqUrl.searchParams.get("ep") || reqUrl.searchParams.get("episode") || "").trim();
   const qType = (reqUrl.searchParams.get("type") || "").trim();
 
-  const { episode, tmdbFromToken, seasonFromToken } = parseWatchToken(rawEpToken, qEp);
-  const effectiveTmdb = qTmdbId || tmdbFromToken || "";
-  const effectiveSeason = qSeason || (seasonFromToken ? String(seasonFromToken) : "");
-  const dedupeKey = `${origin}:${rawAnilistId}:${rawAudio}:${episode}:${effectiveTmdb}:${effectiveSeason}:${requestedLang}`;
+  const target = await resolveDirectTarget(rawId, {
+    tmdbId: qTmdbId,
+    imdbId: qImdbId,
+    season: qSeason,
+    ep: qEp,
+    type: qType,
+  }, rawEpToken);
 
-  const target = await dedupeInflight(nxshaStreamInflight, dedupeKey, async () => {
-    const mapping = await resolveTmdbMapping(rawAnilistId, {
-      absoluteEpisode: episode,
-      tmdbId: effectiveTmdb,
-      season: effectiveSeason,
-      type: qType,
-    });
-    const items = await extractWithSeasonFallback(mapping, episode);
+  const dedupeKey = `${origin}:${target.tmdbId}:${target.imdbId}:${rawAudio}:${target.mediaType}:${target.season}:${target.episode}:${requestedLang}`;
+
+  const proxyTarget = await dedupeInflight(nxshaStreamInflight, dedupeKey, async () => {
+    const resolved = await extractNxshaSources(
+      target.tmdbId || "",
+      target.mediaType,
+      target.season,
+      target.episode,
+      target.imdbId || ""
+    );
+    const items = resolved.items || [];
     const availableLanguages = buildAvailableLanguages(items);
     const defaultLang = pickDefaultLangCode(availableLanguages, requestedLang, String(rawAudio || "sub").toLowerCase()) || "hin";
     const hlsItems = items.filter((x) => x.type === "hls");
@@ -661,29 +712,29 @@ async function handleStream(request, rawAnilistId, rawAudio, rawEpToken) {
     return buildHlsProxyUrl(origin, chosen.url, chosen.referer);
   });
 
-  if (!target) {
-    return nxshaJson({ success: false, error: "No playable Nxsha HLS stream found" }, 404);
+  if (!proxyTarget) {
+    return nxshaJson({ ok: false, success: false, error: "No playable Nxsha HLS stream found" }, 404);
   }
-  return handleHlsProxy(new Request(target, { method: request.method, headers: request.headers }));
+  return handleHlsProxy(new Request(proxyTarget, { method: request.method, headers: request.headers }));
 }
 
 export default {
   async fetch(request) {
     const url = new URL(request.url, getPublicBaseUrl(request));
     try {
-      const streamMatch = url.pathname.match(/^\/stream\/nxsha\/(\d+)\/(sub|dub)\/([^/]+)\/?$/i);
+      const streamMatch = url.pathname.match(/^\/stream\/nxsha\/([^/]+)\/(sub|dub)\/([^/]+)\/?$/i);
       if (streamMatch) {
         return await handleStream(request, streamMatch[1], streamMatch[2], streamMatch[3]);
       }
 
-      const watchMatch = url.pathname.match(/^\/watch\/nxsha\/(\d+)\/(sub|dub)\/([^/]+)\/?$/i);
+      const watchMatch = url.pathname.match(/^\/watch\/nxsha\/([^/]+)\/(sub|dub)\/([^/]+)\/?$/i);
       if (watchMatch) {
         return await handleWatch(request, watchMatch[1], watchMatch[2], watchMatch[3]);
       }
 
-      return nxshaJson({ success: false, error: "Not found" }, 404);
+      return nxshaJson({ ok: false, success: false, error: "Not found" }, 404);
     } catch (error) {
-      return nxshaJson({ success: false, error: error.message }, error.status ?? 502);
+      return nxshaJson({ ok: false, success: false, error: error.message }, error.status ?? 502);
     }
   },
 };

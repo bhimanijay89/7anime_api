@@ -178,7 +178,9 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
   }
   if (provider === SERVER3_PROVIDER) {
     if (extraOpts.tmdbId) watchUrl.searchParams.set("tmdbId", extraOpts.tmdbId);
+    if (extraOpts.imdbId) watchUrl.searchParams.set("imdbId", extraOpts.imdbId);
     if (extraOpts.season) watchUrl.searchParams.set("season", extraOpts.season);
+    if (extraOpts.type) watchUrl.searchParams.set("type", extraOpts.type);
     if (extraOpts.ep) watchUrl.searchParams.set("ep", extraOpts.ep);
   }
 
@@ -251,14 +253,14 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
 /**
  * Resolves exactly one isolated server based on `server=1|2|3` (defaulting to `server=1`):
  * - server=1 -> Japanese/English waterfall (anipm -> pahenime -> anikoto -> anihq)
- * - server=2 -> AnimeSalt ONLY (Hindi default / multi-language)
- * - server=3 -> Nxsha ONLY (cached AniList -> TMDB multi-season mapping)
+ * - server=2 -> AnimeSalt ONLY (Hindi default / multi-language via AniList ID)
+ * - server=3 -> Nxsha ONLY (direct tmdbId or imdbId, zero AniList overhead)
  */
 export async function resolveAutoStream(request, params = {}) {
   const origin = getPublicBaseUrl(request);
   const url = new URL(request.url, origin);
 
-  const rawAnilistId = params.anilistId || url.searchParams.get("anilistId") || url.searchParams.get("id") || "";
+  const rawAnilistId = String(params.anilistId || url.searchParams.get("anilistId") || url.searchParams.get("id") || "").trim();
   const rawEp = params.episode || url.searchParams.get("episode") || url.searchParams.get("ep") || "1";
   const category = String(params.category || url.searchParams.get("category") || url.searchParams.get("audio") || "sub")
     .trim()
@@ -267,8 +269,11 @@ export async function resolveAutoStream(request, params = {}) {
   const rawServer = String(params.server ?? url.searchParams.get("server") ?? "").trim();
   const serverNum = rawServer === "2" ? 2 : rawServer === "3" ? 3 : rawServer === "1" || rawServer === "" ? 1 : 0;
   const lang = String(url.searchParams.get("lang") || (serverNum >= 2 ? "hin" : "")).trim().toLowerCase();
+  const routeImdb = /^tt\d+$/i.test(rawAnilistId) ? rawAnilistId.toLowerCase() : "";
   const tmdbId = String(url.searchParams.get("tmdbId") || "").trim();
+  const imdbId = String(url.searchParams.get("imdbId") || url.searchParams.get("imdb_id") || routeImdb || "").trim();
   const season = String(url.searchParams.get("season") || "").trim();
+  const mediaType = String(url.searchParams.get("type") || "").trim().toLowerCase();
   const qEp = String(url.searchParams.get("ep") || "").trim();
   const excludeSet = new Set(
     String(url.searchParams.get("exclude") || "")
@@ -277,11 +282,7 @@ export async function resolveAutoStream(request, params = {}) {
       .filter(Boolean)
   );
 
-  const anilistId = Number(rawAnilistId);
   const epNum = Number(rawEp);
-  if (!Number.isInteger(anilistId) || anilistId <= 0) {
-    throw Object.assign(new Error("Invalid or missing anilistId"), { status: 400 });
-  }
   if (!Number.isFinite(epNum) || epNum <= 0) {
     throw Object.assign(new Error("Invalid or missing episode number"), { status: 400 });
   }
@@ -292,7 +293,70 @@ export async function resolveAutoStream(request, params = {}) {
     throw Object.assign(new Error(`Invalid server '${rawServer}'. Must be 1, 2, or 3`), { status: 400 });
   }
 
-  const dedupeKey = `auto:s${serverNum}:${origin}:${anilistId}:${category}:${epNum}:${preferred}:${lang}:${tmdbId}:${season}:${qEp}:${[...excludeSet].sort().join(",")}`;
+  // Server 3 (Nxsha) uses tmdbId or imdbId directly — zero AniList lookup overhead
+  if (serverNum === 3) {
+    const validTmdb = /^\d+$/.test(tmdbId) && Number(tmdbId) > 0 ? tmdbId : "";
+    const validImdb = /^tt\d+$/i.test(imdbId) ? imdbId.toLowerCase() : "";
+    if (!validTmdb && !validImdb) {
+      throw Object.assign(new Error("Nxsha (server=3) requires tmdbId or imdbId"), { status: 400 });
+    }
+    const directTargetId = validTmdb || validImdb;
+    const dedupeKey = `auto:s3:${origin}:${directTargetId}:${validImdb}:${mediaType}:${season}:${epNum}:${qEp}:${category}:${lang}`;
+
+    return dedupeInflight(resolveInflight, dedupeKey, async () => {
+      const resolved = await withTimeout(
+        () => trySingleProvider(SERVER3_PROVIDER, directTargetId, epNum, category, origin, null, lang || "hin", SERVER3_TIMEOUT_MS, {
+          tmdbId: validTmdb,
+          imdbId: validImdb,
+          season,
+          type: mediaType,
+          ep: qEp,
+          headers: request.headers,
+        }),
+        SERVER3_TIMEOUT_MS,
+        "Server 3 (nxsha)"
+      ).catch((err) => {
+        throw Object.assign(new Error(`Server 3 (Nxsha) failed: ${err.message}`), { status: err.status ?? 404 });
+      });
+
+      const server3 = {
+        label: "Server 3 (Nxsha Multi-Lang)",
+        ...resolved,
+        fallbackProviders: [],
+      };
+
+      return {
+        ok: true,
+        success: true,
+        server: 3,
+        source: "nxsha",
+        provider: "nxsha",
+        audio: category,
+        ...(validTmdb ? { tmdbId: Number(validTmdb) } : {}),
+        ...(validImdb ? { imdbId: validImdb } : {}),
+        episode: server3.tmdb?.episode ?? epNum,
+        category,
+        ...(server3.tmdb ? { tmdb: server3.tmdb } : {}),
+        url: server3.stream.url,
+        isM3U8: server3.stream.isM3U8,
+        defaultLanguage: server3.defaultLanguage || lang || "hin",
+        defaultLanguageInfo: server3.defaultLanguageInfo || null,
+        availableLanguages: server3.availableLanguages || [],
+        streamsByLanguage: server3.streamsByLanguage || {},
+        streams: server3.streams,
+        server1: null,
+        server2: null,
+        server3,
+      };
+    });
+  }
+
+  const anilistId = Number(rawAnilistId);
+  if (!Number.isInteger(anilistId) || anilistId <= 0) {
+    throw Object.assign(new Error("Invalid or missing anilistId"), { status: 400 });
+  }
+
+  const dedupeKey = `auto:s${serverNum}:${origin}:${anilistId}:${category}:${epNum}:${preferred}:${lang}:${[...excludeSet].sort().join(",")}`;
 
   const media = await getMedia(anilistId).catch(() => null);
   const animeTitle = media?.title?.english || media?.title?.romaji || null;
@@ -356,87 +420,43 @@ export async function resolveAutoStream(request, params = {}) {
       };
     }
 
-    if (serverNum === 2) {
-      const resolved = await withTimeout(
-        () => trySingleProvider(SERVER2_PROVIDER, anilistId, epNum, category, origin, media, lang || "hin", SERVER2_TIMEOUT_MS, {
-          headers: request.headers,
-        }),
-        SERVER2_TIMEOUT_MS,
-        "Server 2 (animesalt)"
-      ).catch((err) => {
-        throw Object.assign(new Error(`Server 2 (AnimeSalt) failed: ${err.message}`), { status: err.status ?? 404 });
-      });
-
-      const server2 = {
-        label: "Server 2 (AnimeSalt Multi-Lang)",
-        ...resolved,
-        fallbackProviders: [],
-      };
-
-      return {
-        success: true,
-        server: 2,
-        source: "animesalt",
-        provider: "animesalt",
-        audio: category,
-        anilistId,
-        episode: epNum,
-        category,
-        title: animeTitle,
-        url: server2.stream.url,
-        isM3U8: server2.stream.isM3U8,
-        defaultLanguage: server2.defaultLanguage || lang || "hin",
-        defaultLanguageInfo: server2.defaultLanguageInfo || null,
-        availableLanguages: server2.availableLanguages || [],
-        streamsByLanguage: server2.streamsByLanguage || {},
-        streams: server2.streams,
-        server1: null,
-        server2,
-        server3: null,
-      };
-    }
-
-    // server === 3: Nxsha ONLY via cached AniList -> TMDB multi-season mapping
+    // server === 2: AnimeSalt ONLY (Hindi default / multi-lang via AniList ID)
     const resolved = await withTimeout(
-      () => trySingleProvider(SERVER3_PROVIDER, anilistId, epNum, category, origin, media, lang || "hin", SERVER3_TIMEOUT_MS, {
-        tmdbId,
-        season,
-        ep: qEp,
+      () => trySingleProvider(SERVER2_PROVIDER, anilistId, epNum, category, origin, media, lang || "hin", SERVER2_TIMEOUT_MS, {
         headers: request.headers,
       }),
-      SERVER3_TIMEOUT_MS,
-      "Server 3 (nxsha)"
+      SERVER2_TIMEOUT_MS,
+      "Server 2 (animesalt)"
     ).catch((err) => {
-      throw Object.assign(new Error(`Server 3 (Nxsha) failed: ${err.message}`), { status: err.status ?? 404 });
+      throw Object.assign(new Error(`Server 2 (AnimeSalt) failed: ${err.message}`), { status: err.status ?? 404 });
     });
 
-    const server3 = {
-      label: "Server 3 (Nxsha Multi-Lang)",
+    const server2 = {
+      label: "Server 2 (AnimeSalt Multi-Lang)",
       ...resolved,
       fallbackProviders: [],
     };
 
     return {
       success: true,
-      server: 3,
-      source: "nxsha",
-      provider: "nxsha",
+      server: 2,
+      source: "animesalt",
+      provider: "animesalt",
       audio: category,
       anilistId,
       episode: epNum,
       category,
       title: animeTitle,
-      ...(server3.tmdb ? { tmdb: server3.tmdb } : {}),
-      url: server3.stream.url,
-      isM3U8: server3.stream.isM3U8,
-      defaultLanguage: server3.defaultLanguage || lang || "hin",
-      defaultLanguageInfo: server3.defaultLanguageInfo || null,
-      availableLanguages: server3.availableLanguages || [],
-      streamsByLanguage: server3.streamsByLanguage || {},
-      streams: server3.streams,
+      url: server2.stream.url,
+      isM3U8: server2.stream.isM3U8,
+      defaultLanguage: server2.defaultLanguage || lang || "hin",
+      defaultLanguageInfo: server2.defaultLanguageInfo || null,
+      availableLanguages: server2.availableLanguages || [],
+      streamsByLanguage: server2.streamsByLanguage || {},
+      streams: server2.streams,
       server1: null,
-      server2: null,
-      server3,
+      server2,
+      server3: null,
     };
   });
 }

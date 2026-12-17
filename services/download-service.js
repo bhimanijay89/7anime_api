@@ -66,12 +66,12 @@ export function resolveLangDisplayLabel(langCode = "") {
   return LANG_DISPLAY_NAMES[code] || (code.charAt(0).toUpperCase() + code.slice(1));
 }
 
-export async function resolveAnimeDisplayTitle(anilistId, explicitTitle = "") {
+export async function resolveAnimeDisplayTitle(anilistId, explicitTitle = "", skipAnilist = false) {
   const manual = String(explicitTitle || "").trim();
   if (manual && !/^(?:[a-z]+_)?anilist_\d+/i.test(manual) && !/^anime_\d+$/i.test(manual)) {
     return sanitizeCleanTitle(manual);
   }
-  if (anilistId) {
+  if (!skipAnilist && anilistId && /^\d+$/.test(String(anilistId))) {
     const media = await getMedia(anilistId).catch(() => null);
     const metaTitle = media?.title?.english || media?.title?.romaji || "";
     if (metaTitle) return sanitizeCleanTitle(metaTitle);
@@ -228,7 +228,7 @@ export function resolveDownloadPool({ server = "", provider = "", lang = "", mul
 /**
  * Resolves a stream from the local 7Anime watch endpoint for a given provider.
  */
-export async function resolveProviderStream(provider, anilistId, episode, audio, baseUrl = "http://localhost:4000", lang = "") {
+export async function resolveProviderStream(provider, anilistId, episode, audio, baseUrl = "http://localhost:4000", lang = "", directOpts = {}) {
   try {
     let watchPath = `/watch/${provider}/${anilistId}/${audio}/${provider}-${episode}`;
     if (provider === "animesalt" && /^\d+(?:\.\d+)?$/.test(String(episode))) {
@@ -240,13 +240,23 @@ export async function resolveProviderStream(provider, anilistId, episode, audio,
       const list = epJson?.episodes?.[audio] ?? epJson?.episodes?.sub ?? [];
       const match = list.find((item) => Number(item.number) === Number(episode));
       if (match?.id) watchPath = match.id.startsWith("/") ? match.id : `/${match.id}`;
-    } else if (provider === "nxsha" && /^\d+(?:\.\d+)?$/.test(String(episode))) {
-      watchPath = `/watch/nxsha/${anilistId}/${audio}/${episode}`;
+    } else if (provider === "nxsha") {
+      const targetId = directOpts.tmdbId || directOpts.imdbId;
+      if (!targetId) {
+        throw Object.assign(new Error("Nxsha (server=3) requires tmdbId or imdbId"), { status: 400 });
+      }
+      watchPath = `/watch/nxsha/${targetId}/${audio}/${episode}`;
     }
     const watchObj = new URL(watchPath, baseUrl);
     const effectiveLang = (provider === "animesalt" || provider === "nxsha") ? (lang || "hin") : "";
     if (effectiveLang) {
       watchObj.searchParams.set("lang", effectiveLang);
+    }
+    if (provider === "nxsha") {
+      if (directOpts.tmdbId) watchObj.searchParams.set("tmdbId", String(directOpts.tmdbId));
+      if (directOpts.imdbId) watchObj.searchParams.set("imdbId", String(directOpts.imdbId));
+      if (directOpts.season) watchObj.searchParams.set("season", String(directOpts.season));
+      if (directOpts.mediaType) watchObj.searchParams.set("type", String(directOpts.mediaType));
     }
     const res = await fetch(watchObj.toString(), { signal: AbortSignal.timeout(45000) });
     if (!res.ok) {
@@ -307,6 +317,10 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
     lang = "",
     multiLang = false,
     title = "",
+    tmdbId = "",
+    imdbId = "",
+    season = "",
+    mediaType = "",
     quality = "720p",
     signal = null,
     baseUrl = "http://localhost:4000",
@@ -315,10 +329,14 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
 
   const pool = resolveDownloadPool({ server, provider: preferredProvider, lang, multiLang });
   const { poolMode, preferredProvider: effectivePref, normalizedLang, providersToTry } = pool;
+  if (poolMode === "server3" && !tmdbId && !imdbId) {
+    throw Object.assign(new Error("Nxsha (server=3) requires tmdbId or imdbId"), { status: 400 });
+  }
   const normalizedQuality = normalizeQuality(quality);
+  const effectiveId = poolMode === "server3" ? `${tmdbId || imdbId}_s${season || 1}` : anilistId;
 
   const errors = [];
-  const cacheKey = buildJobKey(anilistId, episode, audio, effectivePref, normalizedLang, normalizedQuality, poolMode);
+  const cacheKey = buildJobKey(effectiveId, episode, audio, effectivePref, normalizedLang, normalizedQuality, poolMode);
   console.log(`[DownloadService] Pool=${poolMode} candidates=[${providersToTry.join(" -> ")}] (lang=${normalizedLang || "default"}, quality=${normalizedQuality})`);
 
   pruneOldTempDownloads();
@@ -333,7 +351,7 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
         if (audio === "sub" && !hasLangOverride && !probe.hasSubtitles && !options.reuseNoSubCache) {
           console.log(`[DownloadService] Cached MP4 for ${cacheKey} lacks subtitles; re-resolving with subtitle muxing...`);
         } else {
-          const animeTitle = await resolveAnimeDisplayTitle(anilistId, title);
+          const animeTitle = await resolveAnimeDisplayTitle(anilistId, title, poolMode === "server3");
           console.log(`[DownloadService] Reusing existing validated MP4 for ${cacheKey}: ${existing}`);
           return {
             filePath: fullPath,
@@ -355,8 +373,13 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
   for (const provider of providersToTry) {
     if (signal?.aborted) throw new Error("Download cancelled");
 
-    console.log(`[DownloadService] Attempting provider: ${provider} (AniList: ${anilistId}, Ep: ${episode}, Audio: ${audio})...`);
-    const stream = await resolveProviderStream(provider, anilistId, episode, audio, baseUrl, lang);
+    console.log(`[DownloadService] Attempting provider: ${provider} (ID: ${effectiveId}, Ep: ${episode}, Audio: ${audio})...`);
+    const stream = await resolveProviderStream(provider, anilistId, episode, audio, baseUrl, lang, {
+      tmdbId,
+      imdbId,
+      season,
+      mediaType,
+    });
 
     if (!stream) {
       errors.push({ provider, reason: "No playable stream returned by provider" });
@@ -440,7 +463,7 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
           }
         }
 
-        const animeTitle = await resolveAnimeDisplayTitle(anilistId, title || stream.animeTitle);
+        const animeTitle = await resolveAnimeDisplayTitle(anilistId, title || stream.animeTitle, poolMode === "server3");
         pruneOldTempDownloads(0, targetFile);
         console.log(`[DownloadService] Successfully produced valid MP4 using provider: ${provider}! (Title: "${animeTitle}", Duration: ${result.probe.duration}s, Codecs: ${result.probe.video?.codec}/${result.probe.audio?.codec}, Subtitles: ${result.probe.subtitles?.length || 0})`);
         return {
@@ -473,12 +496,16 @@ export async function generateEpisodeMp4(anilistId, episode, audio = "sub", opti
  * never time out while segments download & mux.
  */
 export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", options = {}) {
-  const { server = "", preferredProvider = null, lang = "", multiLang = false, title = "", quality = "720p", fresh = false } = options;
+  const { server = "", preferredProvider = null, lang = "", multiLang = false, title = "", tmdbId = "", imdbId = "", season = "", mediaType = "", quality = "720p", fresh = false } = options;
   const pool = resolveDownloadPool({ server, provider: preferredProvider, lang, multiLang });
   const { poolMode, preferredProvider: effectivePref, normalizedLang, providersToTry } = pool;
+  if (poolMode === "server3" && !tmdbId && !imdbId) {
+    throw Object.assign(new Error("Nxsha (server=3) requires tmdbId or imdbId"), { status: 400 });
+  }
   const normalizedQuality = normalizeQuality(quality);
-  const jobKey = buildJobKey(anilistId, episode, audio, effectivePref, normalizedLang, normalizedQuality, poolMode);
-  const animeTitle = await resolveAnimeDisplayTitle(anilistId, title);
+  const effectiveId = poolMode === "server3" ? `${tmdbId || imdbId}_s${season || 1}` : anilistId;
+  const jobKey = buildJobKey(effectiveId, episode, audio, effectivePref, normalizedLang, normalizedQuality, poolMode);
+  const animeTitle = await resolveAnimeDisplayTitle(anilistId, title, poolMode === "server3");
 
   const existing = downloadJobs.get(jobKey);
   if (!fresh && existing) {
@@ -615,11 +642,15 @@ export async function startOrPollDownloadJob(anilistId, episode, audio = "sub", 
 }
 
 export async function resolveOrAwaitEpisodeMp4(anilistId, episode, audio = "sub", options = {}) {
-  const { server = "", preferredProvider = null, lang = "", multiLang = false, title = "", quality = "720p", fresh = false } = options;
+  const { server = "", preferredProvider = null, lang = "", multiLang = false, title = "", tmdbId = "", imdbId = "", season = "", mediaType = "", quality = "720p", fresh = false } = options;
   const pool = resolveDownloadPool({ server, provider: preferredProvider, lang, multiLang });
   const { poolMode, preferredProvider: effectivePref, normalizedLang } = pool;
+  if (poolMode === "server3" && !tmdbId && !imdbId) {
+    throw Object.assign(new Error("Nxsha (server=3) requires tmdbId or imdbId"), { status: 400 });
+  }
   const normalizedQuality = normalizeQuality(quality);
-  const jobKey = buildJobKey(anilistId, episode, audio, effectivePref, normalizedLang, normalizedQuality, poolMode);
+  const effectiveId = poolMode === "server3" ? `${tmdbId || imdbId}_s${season || 1}` : anilistId;
+  const jobKey = buildJobKey(effectiveId, episode, audio, effectivePref, normalizedLang, normalizedQuality, poolMode);
   const existing = downloadJobs.get(jobKey);
 
   if (!fresh && existing) {

@@ -154,22 +154,22 @@ export default {
       return handleHlsProxy(request);
     }
 
-    m = path.match(/^\/watch\/auto\/(\d+)\/(sub|dub)\/(\d+(?:\.\d+)?)\/?$/i);
+    m = path.match(/^\/watch\/auto\/([a-z0-9_-]+)\/(sub|dub)\/(\d+(?:\.\d+)?)\/?$/i);
     if (m) {
       try {
         const result = await resolveAutoStream(request, { anilistId: m[1], category: m[2], episode: m[3] });
         return json(result, 200);
       } catch (e) {
-        return json({ success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
+        return json({ ok: false, success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
       }
     }
 
-    m = path.match(/^\/stream\/auto\/(\d+)\/(sub|dub)\/(\d+(?:\.\d+)?)\/?$/i);
+    m = path.match(/^\/stream\/auto\/([a-z0-9_-]+)\/(sub|dub)\/(\d+(?:\.\d+)?)\/?$/i);
     if (m) {
       try {
         return await handleAutoStreamRequest(request, { anilistId: m[1], category: m[2], episode: m[3] });
       } catch (e) {
-        return json({ success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
+        return json({ ok: false, success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
       }
     }
 
@@ -178,7 +178,7 @@ export default {
         const result = await resolveAutoStream(request);
         return json(result, 200);
       } catch (e) {
-        return json({ success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
+        return json({ ok: false, success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
       }
     }
 
@@ -265,16 +265,18 @@ export default {
       return animesaltHandler.fetch(request);
     }
 
-    m = path.match(/^\/watch\/nxsha\/(\d+)\/(sub|dub)\/([^/]+)\/?$/i);
+    m = path.match(/^\/watch\/nxsha\/([^/]+)\/(sub|dub)\/([^/]+)\/?$/i);
     if (m) {
       const [, id, audio, ep] = m;
       const origin = getPublicBaseUrl(request);
       const lang = (url.searchParams.get("lang") ?? "").trim().toLowerCase() || "default";
       const tmdbId = (url.searchParams.get("tmdbId") ?? "").trim();
+      const imdbId = (url.searchParams.get("imdbId") ?? url.searchParams.get("imdb_id") ?? "").trim();
       const season = (url.searchParams.get("season") ?? "").trim();
       const qEp = (url.searchParams.get("ep") ?? "").trim();
+      const mediaType = (url.searchParams.get("type") ?? "").trim();
       return cachedWatch(
-        `watch:nxsha:${origin}:${id}:${audio}:${ep}:${lang}:${tmdbId}:${season}:${qEp}`,
+        `watch:nxsha:${origin}:${id}:${audio}:${ep}:${lang}:${tmdbId}:${imdbId}:${season}:${qEp}:${mediaType}`,
         () => nxshaHandler.fetch(request),
         SIGNED_STREAM_WATCH_TTL
       );
