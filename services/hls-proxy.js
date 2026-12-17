@@ -341,12 +341,21 @@ export async function handleHlsProxy(request) {
 
     const isObfuscatedSegment = isObfuscatedMediaCdnUrl(target) || (fromPlaylist && !target.pathname.toLowerCase().endsWith(".m3u8"));
     if (request.method === "HEAD") {
-      const headType = target.pathname.toLowerCase().endsWith(".m3u8")
+      const isHeadManifest = target.pathname.toLowerCase().endsWith(".m3u8");
+      const headType = isHeadManifest
         ? "application/vnd.apple.mpegurl; charset=utf-8"
         : isObfuscatedSegment
           ? "video/mp2t"
           : upstream.headers.get("content-type") ?? "application/octet-stream";
-      return { isHead: true, status: upstream.status, headType };
+      const upAcceptRanges = upstream.headers.get("accept-ranges") || "";
+      const headHeaders = {
+        "Content-Type": headType,
+        "Cache-Control": isHeadManifest ? "no-store" : "public, max-age=86400, immutable",
+        ...(!isHeadManifest ? { "Accept-Ranges": upAcceptRanges && upAcceptRanges !== "none" ? upAcceptRanges : "bytes" } : {}),
+      };
+      const cl = upstream.headers.get("content-length");
+      if (cl && !isHeadManifest) headHeaders["Content-Length"] = cl;
+      return { isHead: true, status: upstream.status, headHeaders };
     }
 
     const passthroughHeaders = {};
@@ -467,7 +476,7 @@ export async function handleHlsProxy(request) {
     if (result.isHead) {
       return new Response(null, {
         status: result.status,
-        headers: corsHeaders({ "Content-Type": result.headType }),
+        headers: corsHeaders(result.headHeaders),
       });
     }
     if (result.isManifest) {
@@ -503,7 +512,7 @@ export async function handleHlsProxy(request) {
 
       const outHeaders = corsHeaders({
         "Content-Type": contentType,
-        "Accept-Ranges": result.upstreamAcceptRanges || "bytes",
+        "Accept-Ranges": (result.upstreamAcceptRanges && result.upstreamAcceptRanges !== "none") ? result.upstreamAcceptRanges : "bytes",
         "Cache-Control": isImmutableSegment ? "public, max-age=86400, immutable" : "private, max-age=60",
         ...passthroughHeaders,
       });
@@ -532,7 +541,7 @@ export async function handleHlsProxy(request) {
 
     const outHeaders = corsHeaders({
       "Content-Type": contentType,
-      "Accept-Ranges": result.upstreamAcceptRanges || "bytes",
+      "Accept-Ranges": (result.upstreamAcceptRanges && result.upstreamAcceptRanges !== "none") ? result.upstreamAcceptRanges : "bytes",
       "Cache-Control": isImmutableSegment ? "public, max-age=86400, immutable" : "private, max-age=60",
       ...passthroughHeaders,
     });

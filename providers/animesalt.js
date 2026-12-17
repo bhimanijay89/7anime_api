@@ -988,7 +988,7 @@ function mediaResponse(body, status = 200, headers = {}) {
       "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
       "Access-Control-Allow-Headers": "Range, Origin, Accept",
       "Access-Control-Expose-Headers": "Content-Length, Content-Range, Content-Type, Accept-Ranges",
-      "Cache-Control": status >= 400 ? "no-store, no-cache, must-revalidate" : "private, max-age=30",
+      "Cache-Control": status >= 400 ? "no-store, no-cache, must-revalidate" : "no-store",
       ...headers,
     },
   });
@@ -1131,14 +1131,19 @@ async function handleStream(request, rawSlug, rawAudio) {
       const looksLikeTs = isTransportStream(raw)
         || raw[0] === 0x47
         || (isObfuscatedSegment && raw.length > 0 && !txt.startsWith("<") && !txt.startsWith("{"));
+      const upAcceptRanges = up.headers.get("accept-ranges") || "";
       const responseHeaders = {
         "Content-Type": looksLikeTs
           ? "video/mp2t"
           : /\.aac(?:$|\?)/i.test(upstreamUrl)
             ? "audio/aac"
             : upstreamType ?? "application/octet-stream",
+        "Accept-Ranges": upAcceptRanges && upAcceptRanges !== "none" ? upAcceptRanges : "bytes",
+        "Cache-Control": (looksLikeTs || isObfuscatedSegment || /\.(?:ts|m4s|aac)(?:$|\?)/i.test(upstreamUrl))
+          ? "public, max-age=86400, immutable"
+          : "private, max-age=60",
       };
-      for (const name of ["content-range", "accept-ranges", "etag", "last-modified"]) {
+      for (const name of ["content-range", "content-length", "etag", "last-modified"]) {
         const value = up.headers.get(name);
         if (value) responseHeaders[name] = value;
       }
@@ -1155,12 +1160,21 @@ async function handleStream(request, rawSlug, rawAudio) {
 
     const isObfuscatedSegment = isObfuscatedMediaCdnUrl(targetObj);
     if (request.method === "HEAD") {
-      const headType = upstreamUrl.toLowerCase().includes(".m3u8")
+      const isHeadManifest = upstreamUrl.toLowerCase().includes(".m3u8");
+      const headType = isHeadManifest
         ? "application/vnd.apple.mpegurl; charset=utf-8"
         : isObfuscatedSegment
           ? "video/mp2t"
           : upstream.headers.get("content-type") ?? "application/octet-stream";
-      return mediaResponse(null, upstream.status, { "Content-Type": headType });
+      const upAcceptRanges = upstream.headers.get("accept-ranges") || "";
+      const headHeaders = {
+        "Content-Type": headType,
+        "Cache-Control": isHeadManifest ? "no-store" : "public, max-age=86400, immutable",
+        ...(!isHeadManifest ? { "Accept-Ranges": upAcceptRanges && upAcceptRanges !== "none" ? upAcceptRanges : "bytes" } : {}),
+      };
+      const cl = upstream.headers.get("content-length");
+      if (cl && !isHeadManifest) headHeaders["Content-Length"] = cl;
+      return mediaResponse(null, upstream.status, headHeaders);
     }
 
     if (resourceParam && !upstreamUrl.toLowerCase().includes(".m3u8") && upstream.body && typeof upstream.body.getReader === "function") {
@@ -1186,17 +1200,19 @@ async function handleStream(request, rawSlug, rawAudio) {
       const looksLikeTs = isTransportStream(firstBuf)
         || firstBuf[0] === 0x47
         || (isObfuscatedSegment && firstBuf.length > 0 && !firstText.startsWith("<") && !firstText.startsWith("{"));
+      const upAcceptRanges = upstream.headers.get("accept-ranges") || "";
       const responseHeaders = {
         "Content-Type": looksLikeTs
           ? "video/mp2t"
           : /\.aac(?:$|\?)/i.test(upstreamUrl)
             ? "audio/aac"
             : upstreamType ?? "application/octet-stream",
+        "Accept-Ranges": upAcceptRanges && upAcceptRanges !== "none" ? upAcceptRanges : "bytes",
         "Cache-Control": (looksLikeTs || isObfuscatedSegment || /\.(?:ts|m4s|aac)(?:$|\?)/i.test(upstreamUrl))
           ? "public, max-age=86400, immutable"
           : "private, max-age=60",
       };
-      for (const name of ["content-range", "accept-ranges", "etag", "last-modified", "content-length"]) {
+      for (const name of ["content-range", "etag", "last-modified", "content-length"]) {
         const value = upstream.headers.get(name);
         if (value) responseHeaders[name] = value;
       }
