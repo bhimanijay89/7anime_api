@@ -13,7 +13,8 @@ const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
 
 const LANGUAGE_INFO = {
-  hin: { code: "hin", label: "Hindi", name: "Hindi" },
+  hi: { code: "hi", label: "Hindi", name: "Hindi" },
+  hin: { code: "hi", label: "Hindi", name: "Hindi" },
   jpn: { code: "jpn", label: "Japanese", name: "Japanese" },
   eng: { code: "eng", label: "English", name: "English" },
   tam: { code: "tam", label: "Tamil", name: "Tamil" },
@@ -29,7 +30,7 @@ const LANGUAGE_INFO = {
 };
 
 const LANGUAGE_PATTERNS = [
-  [/\b(?:hindi|hin|hi)\b/i, "hin"],
+  [/\b(?:hindi|hin|hi-in|hi)\b/i, "hi"],
   [/\b(?:japanese|jpn|ja|jp|original\s*audio|vo)\b/i, "jpn"],
   [/\b(?:english|eng|en)\b/i, "eng"],
   [/\b(?:tamil|tam|ta)\b/i, "tam"],
@@ -368,8 +369,8 @@ async function extractNxshaSources(tmdbId, type, season, episode, imdbId = "") {
     const hlsCandidates = flat
       .filter((item) => item.type === "hls")
       .sort((a, b) => {
-        const aHin = a.languageCode === "hin" ? 1 : 0;
-        const bHin = b.languageCode === "hin" ? 1 : 0;
+        const aHin = a.languageCode === "hi" ? 1 : 0;
+        const bHin = b.languageCode === "hi" ? 1 : 0;
         return (bHin - aHin) || (b.serverScore - a.serverScore) || (b.qualityScore - a.qualityScore);
       });
 
@@ -392,11 +393,11 @@ async function extractNxshaSources(tmdbId, type, season, episode, imdbId = "") {
     const okUrls = new Set(probeResults.filter((r) => r.status === "ok").map((r) => r.url));
     const healthy = flat.filter((item) => !deadUrls.has(item.url));
     // Never silently drop all Hindi sources if flat returned Hindi and non-404 probe failed
-    const hadHindi = flat.some((item) => item.languageCode === "hin");
-    const hasHealthyHindi = healthy.some((item) => item.languageCode === "hin");
+    const hadHindi = flat.some((item) => item.languageCode === "hi");
+    const hasHealthyHindi = healthy.some((item) => item.languageCode === "hi");
     const items = healthy.length
       ? (hadHindi && !hasHealthyHindi
-          ? [...flat.filter((i) => i.languageCode === "hin" && !probeResults.some((r) => r.url === i.url && r.status === "dead")), ...healthy]
+          ? [...flat.filter((i) => i.languageCode === "hi" && !probeResults.some((r) => r.url === i.url && r.status === "dead")), ...healthy]
           : healthy)
       : flat;
     items.sort((a, b) => Number(okUrls.has(b.url)) - Number(okUrls.has(a.url)));
@@ -409,6 +410,7 @@ async function extractNxshaSources(tmdbId, type, season, episode, imdbId = "") {
 }
 
 const LANG_PRIORITY = {
+  hi: 0,
   hin: 0,
   eng: 1,
   jpn: 2,
@@ -437,7 +439,7 @@ function buildAvailableLanguages(items) {
     const label = LANGUAGE_INFO[item.languageCode]?.label || item.language || item.languageCode.toUpperCase();
     list.push({ code: item.languageCode, label, name: label });
   }
-  // Always prioritize Hindi first at index 0, followed by English, Japanese, Tamil, Telugu, Kannada, Malayalam, etc.
+  // Always prioritize Hindi ('hi') first at index 0, followed by English, Japanese, Tamil, Telugu, Kannada, Malayalam, etc.
   list.sort((a, b) => langPriorityScore(a.code) - langPriorityScore(b.code));
   return list;
 }
@@ -448,7 +450,7 @@ function pickDefaultLangCode(availableLanguages, requestedLang = "", audio = "su
     const matched = availableLanguages.find((l) => l.code === normReq || l.name.toLowerCase() === requestedLang.toLowerCase());
     if (matched) return matched.code;
   }
-  if (availableLanguages.some((l) => l.code === "hin")) return "hin";
+  if (availableLanguages.some((l) => l.code === "hi")) return "hi";
   if (audio === "dub") {
     return (availableLanguages.find((l) => l.code === "eng") ?? availableLanguages.find((l) => l.code === "jpn") ?? availableLanguages[0])?.code ?? null;
   }
@@ -575,7 +577,7 @@ export async function getEpisodes(rawId, ctx = {}) {
       title: target.title || `TMDB ${idTarget}`,
       source: "nxsha",
       numbering: "direct-tmdb",
-      defaultLanguage: "hin",
+      defaultLanguage: "hi",
     },
     episodes: { sub, dub },
   };
@@ -594,7 +596,7 @@ async function handleWatch(request, rawId, rawAudio, rawEpToken) {
   const qSeason = (reqUrl.searchParams.get("season") || "").trim();
   const qEp = (reqUrl.searchParams.get("ep") || reqUrl.searchParams.get("episode") || "").trim();
   const qType = (reqUrl.searchParams.get("type") || "").trim();
-  const requestedLang = (reqUrl.searchParams.get("lang") || "hin").trim();
+  const requestedLang = (reqUrl.searchParams.get("lang") || "hi").trim();
 
   const target = await resolveDirectTarget(rawId, {
     tmdbId: qTmdbId,
@@ -614,13 +616,13 @@ async function handleWatch(request, rawId, rawAudio, rawEpToken) {
   const items = resolved.items || [];
 
   const availableLanguages = buildAvailableLanguages(items);
-  const defaultLanguage = pickDefaultLangCode(availableLanguages, requestedLang, audio) || "hin";
+  const defaultLanguage = pickDefaultLangCode(availableLanguages, requestedLang, audio) || "hi";
   const defaultLanguageInfo = availableLanguages.find((l) => l.code === defaultLanguage)
     ?? LANGUAGE_INFO[defaultLanguage]
     ?? availableLanguages[0]
-    ?? { code: "hin", label: "Hindi", name: "Hindi" };
+    ?? { code: "hi", label: "Hindi", name: "Hindi" };
 
-  // Build stream entries with proxied HLS URLs and always prioritize Hindi (then defaultLanguage & secondary order)
+  // Build stream entries with proxied HLS URLs and always prioritize Hindi ('hi', then defaultLanguage & secondary order)
   const enriched = items
     .map((item) => {
       const targetTrackLang = item.languageCode && item.languageCode !== "multi" ? item.languageCode : defaultLanguage;
@@ -642,7 +644,7 @@ async function handleWatch(request, rawId, rawAudio, rawEpToken) {
       return (bHls - aHls) || (bDef - aDef) || (aLangRank - bLangRank) || (b.serverScore - a.serverScore) || (b.qualityScore - a.qualityScore);
     });
 
-  // Build streamsByLanguage mapping each language code (ordered with Hindi first) -> top proxied stream URL
+  // Build streamsByLanguage mapping each language code (ordered with Hindi 'hi' first) -> top proxied stream URL
   const streamsByLanguage = {};
   for (const langObj of availableLanguages) {
     const bestForLang = enriched.find((x) => x.languageCode === langObj.code && x.type === "hls")
@@ -653,7 +655,7 @@ async function handleWatch(request, rawId, rawAudio, rawEpToken) {
   }
 
   const activeItem = enriched.find((x) => x.type === "hls" && x.languageCode === defaultLanguage)
-    ?? enriched.find((x) => x.type === "hls" && x.languageCode === "hin")
+    ?? enriched.find((x) => x.type === "hls" && x.languageCode === "hi")
     ?? enriched.find((x) => x.type === "hls")
     ?? enriched[0];
 
@@ -749,7 +751,7 @@ async function handleStream(request, rawId, rawAudio, rawEpToken) {
     );
     const items = resolved.items || [];
     const availableLanguages = buildAvailableLanguages(items);
-    const defaultLang = pickDefaultLangCode(availableLanguages, requestedLang, String(rawAudio || "sub").toLowerCase()) || "hin";
+    const defaultLang = pickDefaultLangCode(availableLanguages, requestedLang, String(rawAudio || "sub").toLowerCase()) || "hi";
     const hlsItems = items.filter((x) => x.type === "hls");
     const chosen = hlsItems.find((x) => x.languageCode === defaultLang) ?? hlsItems[0];
     if (!chosen) return null;

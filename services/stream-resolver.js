@@ -151,7 +151,7 @@ async function verifyServer1Playable(stream, provider, signal) {
 }
 
 const MERGED_LANG_LABELS = {
-  hin: "Hindi", jpn: "Japanese", tam: "Tamil", tel: "Telugu", eng: "English",
+  hi: "Hindi", hin: "Hindi", jpn: "Japanese", tam: "Tamil", tel: "Telugu", eng: "English",
   mal: "Malayalam", kan: "Kannada", ben: "Bengali", mar: "Marathi", kor: "Korean",
   fra: "French", spa: "Spanish", zho: "Chinese", deu: "German", por: "Portuguese",
 };
@@ -281,7 +281,7 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
       name: l.name || l.label || MERGED_LANG_LABELS[l.code] || l.code?.toUpperCase(),
     }))
     .sort((a, b) => {
-      const order = { hin: 0, eng: 1, jpn: 2, tam: 3, tel: 4, kan: 5, mal: 6, ben: 7, mar: 8, kor: 9, fra: 10, spa: 11 };
+      const order = { hi: 0, hin: 0, eng: 1, jpn: 2, tam: 3, tel: 4, kan: 5, mal: 6, ben: 7, mar: 8, kor: 9, fra: 10, spa: 11 };
       return (order[a.code] ?? 99) - (order[b.code] ?? 99);
     });
 
@@ -335,7 +335,10 @@ export async function resolveAutoStream(request, params = {}) {
   const preferred = String(url.searchParams.get("provider") || "").trim().toLowerCase();
   const rawServer = String(params.server ?? url.searchParams.get("server") ?? "").trim();
   const serverNum = rawServer === "2" ? 2 : rawServer === "3" ? 3 : rawServer === "1" || rawServer === "" ? 1 : 0;
-  const lang = String(url.searchParams.get("lang") || (serverNum >= 2 ? "hin" : "")).trim().toLowerCase();
+  const rawLang = String(url.searchParams.get("lang") || "").trim().toLowerCase();
+  const lang = serverNum === 3
+    ? (rawLang ? (/^(?:hin|hindi|hi-in|hi)$/i.test(rawLang) ? "hi" : rawLang) : "hi")
+    : (rawLang || (serverNum === 2 ? "hin" : ""));
   const routeImdb = /^tt\d+$/i.test(rawAnilistId) ? rawAnilistId.toLowerCase() : "";
   const tmdbId = String(url.searchParams.get("tmdbId") || "").trim();
   const imdbId = String(url.searchParams.get("imdbId") || url.searchParams.get("imdb_id") || routeImdb || "").trim();
@@ -376,7 +379,7 @@ export async function resolveAutoStream(request, params = {}) {
       cacheKey,
       async () => {
         const resolved = await withTimeout(
-          () => trySingleProvider(SERVER3_PROVIDER, directTargetId, epNum, category, origin, null, lang || "hin", SERVER3_TIMEOUT_MS, {
+          () => trySingleProvider(SERVER3_PROVIDER, directTargetId, epNum, category, origin, null, lang || "hi", SERVER3_TIMEOUT_MS, {
             tmdbId: validTmdb,
             imdbId: validImdb,
             season,
@@ -410,8 +413,8 @@ export async function resolveAutoStream(request, params = {}) {
           ...(server3.tmdb ? { tmdb: server3.tmdb } : {}),
           url: server3.stream.url,
           isM3U8: server3.stream.isM3U8,
-          selectedLanguage: server3.selectedLanguage || server3.defaultLanguage || lang || "hin",
-          defaultLanguage: server3.defaultLanguage || lang || "hin",
+          selectedLanguage: server3.selectedLanguage || server3.defaultLanguage || lang || "hi",
+          defaultLanguage: server3.defaultLanguage || lang || "hi",
           defaultLanguageInfo: server3.defaultLanguageInfo || null,
           availableLanguages: server3.availableLanguages || [],
           streamsByLanguage: server3.streamsByLanguage || {},

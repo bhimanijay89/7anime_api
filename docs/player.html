@@ -764,7 +764,7 @@
   });
 
   const PLAYER_LANG_LABELS = {
-    hin: "Hindi", tam: "Tamil", tel: "Telugu", mal: "Malayalam",
+    hi: "Hindi", hin: "Hindi", tam: "Tamil", tel: "Telugu", mal: "Malayalam",
     ben: "Bengali", mar: "Marathi", kan: "Kannada", eng: "English",
     kor: "Korean", fra: "French", spa: "Spanish", multi: "Multi-Audio"
   };
@@ -805,7 +805,7 @@
     if (typeof sourceObj.defaultLanguage === "string" && sourceObj.defaultLanguage) return sourceObj.defaultLanguage;
     if (sourceObj.defaultLanguage?.code) return sourceObj.defaultLanguage.code;
     const langs = sourceObj.availableLanguages || [];
-    const hin = langs.find((l) => l.code === "hin");
+    const hin = langs.find((l) => l.code === "hi" || l.code === "hin");
     return (hin || langs[0])?.code || null;
   }
 
@@ -959,7 +959,7 @@
             window.location.origin
           );
           srvUrl.searchParams.set("server", String(num));
-          srvUrl.searchParams.set("lang", "hin");
+          srvUrl.searchParams.set("lang", num === 3 ? "hi" : "hin");
           if (num === 3) {
             if (autoPlayState.tmdbId) srvUrl.searchParams.set("tmdbId", autoPlayState.tmdbId);
             if (autoPlayState.imdbId) srvUrl.searchParams.set("imdbId", autoPlayState.imdbId);
@@ -1046,25 +1046,30 @@
     }
   }
 
-  function findHlsAudioTrackIndex(tracks, targetCode = "hin") {
+  function findHlsAudioTrackIndex(tracks, targetCode = "hi") {
     if (!Array.isArray(tracks) || !tracks.length) return -1;
-    const code = String(targetCode || "hin").trim().toLowerCase();
-    const fullName = (PLAYER_LANG_LABELS[code] || (code === "jpn" ? "Japanese" : code)).toLowerCase();
-    const short2 = code === "hin" ? "hi" : code === "eng" ? "en" : code === "jpn" ? "ja" : code;
+    const rawCode = String(targetCode || "hi").trim().toLowerCase();
+    const isHindiReq = /^(?:hi|hin|hindi|hi-in)$/i.test(rawCode);
     return tracks.findIndex((t) => {
       const tl = String(t.lang || "").trim().toLowerCase();
       const tn = String(t.name || "").trim().toLowerCase();
-      return tl === code || tl === short2 || tn.includes(fullName) || tn === code;
+      if (isHindiReq) {
+        return tl === "hi" || tl === "hin" || tl === "hi-in" || tn.includes("hindi");
+      }
+      const fullName = (PLAYER_LANG_LABELS[rawCode] || (rawCode === "jpn" ? "Japanese" : rawCode)).toLowerCase();
+      const short2 = rawCode === "eng" ? "en" : rawCode === "jpn" ? "ja" : rawCode;
+      return tl === rawCode || tl === short2 || tn.includes(fullName) || tn === rawCode;
     });
   }
 
   function applyPreferredHlsAudioTrack(hlsInstance) {
     const tracks = hlsInstance?.audioTracks;
     if (!Array.isArray(tracks) || !tracks.length) return;
-    const preferredCode = (autoPlayState?.activeLangCode || window.activeAnimeSaltLang || "hin").toLowerCase();
+    const fallbackDef = autoPlayState?.activeServer === 3 ? "hi" : "hin";
+    const preferredCode = (autoPlayState?.activeLangCode || window.activeAnimeSaltLang || fallbackDef).toLowerCase();
     let idx = findHlsAudioTrackIndex(tracks, preferredCode);
-    if (idx < 0 && preferredCode !== "hin") {
-      idx = findHlsAudioTrackIndex(tracks, "hin");
+    if (idx < 0 && !/^(?:hi|hin|hindi|hi-in)$/i.test(preferredCode)) {
+      idx = findHlsAudioTrackIndex(tracks, "hi");
     }
     if (idx >= 0) {
       if (hlsInstance.audioTrack !== idx) {
@@ -1077,13 +1082,14 @@
     // Expose all in-playlist tracks as switchable language pills if missing from server metadata
     const srvSlot = autoPlayState?.activeServer === 3 ? autoPlayState?.server3 : autoPlayState?.server2;
     if (autoPlayState?.activeServer >= 2 && tracks.length > 1 && !(srvSlot?.availableLanguages?.length > 1)) {
+      const hinCode = autoPlayState?.activeServer === 3 ? "hi" : "hin";
       const mapped = tracks.map((t, i) => {
         const rawCode = String(t.lang || t.name || `trk${i}`).trim().toLowerCase();
-        const normCode = /hin|hi|hindi/i.test(rawCode) ? "hin"
-          : /eng|en|english/i.test(rawCode) ? "eng"
-          : /jpn|ja|jp|japanese/i.test(rawCode) ? "jpn"
-          : /tam|ta|tamil/i.test(rawCode) ? "tam"
-          : /tel|te|telugu/i.test(rawCode) ? "tel"
+        const normCode = /\b(?:hi|hin|hindi|hi-in)\b/i.test(rawCode) ? hinCode
+          : /\b(?:eng|en|english)\b/i.test(rawCode) ? "eng"
+          : /\b(?:jpn|ja|jp|japanese)\b/i.test(rawCode) ? "jpn"
+          : /\b(?:tam|ta|tamil)\b/i.test(rawCode) ? "tam"
+          : /\b(?:tel|te|telugu)\b/i.test(rawCode) ? "tel"
           : rawCode.slice(0, 3);
         const label = PLAYER_LANG_LABELS[normCode] || t.name || normCode.toUpperCase();
         return { code: normCode, name: label, label };
@@ -1599,9 +1605,11 @@
       : serverParam === "2"
         ? "animesalt"
         : (autoPlayState?.currentProvider || autoPlayState?.server1?.provider || "");
-    const lang = (serverParam === "2" || serverParam === "3")
-      ? (autoPlayState?.activeLangCode || window.activeAnimeSaltLang || "hin")
-      : "";
+    const lang = serverParam === "3"
+      ? (autoPlayState?.activeLangCode || window.activeAnimeSaltLang || "hi")
+      : serverParam === "2"
+        ? (autoPlayState?.activeLangCode || window.activeAnimeSaltLang || "hin")
+        : "";
 
     const dlUrl = new URL("/download", window.location.origin);
     dlUrl.searchParams.set("anilistId", id || tmdbVal || imdbVal);
@@ -1773,7 +1781,7 @@
     if (!item) return;
     clearStallWatchdog();
     if ((p === "animesalt" || p === "nxsha") && item.availableLanguages?.length) {
-      const defCode = getDefaultLangCode(item) || "hin";
+      const defCode = getDefaultLangCode(item) || (p === "nxsha" ? "hi" : "hin");
       const srvNum = p === "nxsha" ? 3 : 2;
       const srvObj = {
         provider: p,

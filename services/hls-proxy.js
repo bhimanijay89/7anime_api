@@ -99,7 +99,8 @@ export function buildHlsProxyUrl(origin, targetUrl, referer = "", ua = "", lang 
 }
 
 const HLS_LANG_REGEX = {
-  hin: /\b(?:hin|hi|hindi)\b/i,
+  hi: /\b(?:hi|hin|hindi|hi-in)\b/i,
+  hin: /\b(?:hi|hin|hindi|hi-in)\b/i,
   eng: /\b(?:eng|en|english)\b/i,
   jpn: /\b(?:jpn|ja|jp|japanese|original)\b/i,
   tam: /\b(?:tam|ta|tamil)\b/i,
@@ -110,8 +111,13 @@ const HLS_LANG_REGEX = {
   mar: /\b(?:mar|mr|marathi)\b/i,
 };
 
+function normalizeTagLang(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  return /^(?:hi|hin|hindi|hi-in)$/i.test(s) ? "hi" : s;
+}
+
 function matchesAudioTagLang(line, langCode) {
-  const code = String(langCode || "").trim().toLowerCase();
+  const code = normalizeTagLang(langCode);
   if (!code) return false;
   const re = HLS_LANG_REGEX[code] || new RegExp(`\\b${code.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i");
   const langAttr = line.match(/\bLANGUAGE="([^"]*)"/i)?.[1] || "";

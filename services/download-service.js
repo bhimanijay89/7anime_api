@@ -19,6 +19,8 @@ function normalizeQuality(raw) {
 }
 
 const LANG_DISPLAY_NAMES = {
+  hi: "Hindi",
+  "hi-in": "Hindi",
   hin: "Hindi",
   hindi: "Hindi",
   tam: "Tamil",
@@ -177,7 +179,7 @@ export const SERVER3_DOWNLOAD_POOL = ["nxsha"];
 export const PROVIDER_PRIORITY = [...SERVER1_DOWNLOAD_POOL, ...SERVER2_DOWNLOAD_POOL, ...SERVER3_DOWNLOAD_POOL];
 
 const MULTI_LANG_CODES = new Set([
-  "hin", "tam", "tel", "mal", "ben", "mar", "eng", "kan", "kor", "fra", "spa", "multi"
+  "hi", "hi-in", "hin", "tam", "tel", "mal", "ben", "mar", "eng", "kan", "kor", "fra", "spa", "multi"
 ]);
 
 /**
@@ -248,7 +250,11 @@ export async function resolveProviderStream(provider, anilistId, episode, audio,
       watchPath = `/watch/nxsha/${targetId}/${audio}/${episode}`;
     }
     const watchObj = new URL(watchPath, baseUrl);
-    const effectiveLang = (provider === "animesalt" || provider === "nxsha") ? (lang || "hin") : "";
+    const effectiveLang = provider === "nxsha"
+      ? (lang ? (/^(?:hin|hindi|hi-in|hi)$/i.test(lang) ? "hi" : lang) : "hi")
+      : provider === "animesalt"
+        ? (lang || "hin")
+        : "";
     if (effectiveLang) {
       watchObj.searchParams.set("lang", effectiveLang);
     }
