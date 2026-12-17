@@ -11,7 +11,7 @@ import { getEpisodesResponse, getFilteredEpisodesResponse } from "./core/episode
 import { resolveProviders }         from "./core/episode-strategy.js";
 import { resolveEpisodeDownloads }  from "./services/download-resolver.js";
 import { handleHlsProxy }           from "./services/hls-proxy.js";
-import { resolveAutoStream }        from "./services/stream-resolver.js";
+import { handleAutoStreamRequest, resolveAutoStream } from "./services/stream-resolver.js";
 import { getAsync, setAsync, isFresh, mapTTL, WATCH_TTL, _CACHE_ENABLED } from "./core/smartcache.js";
 
 initHttpKeepAlive();
@@ -164,6 +164,15 @@ export default {
       }
     }
 
+    m = path.match(/^\/stream\/auto\/(\d+)\/(sub|dub)\/(\d+(?:\.\d+)?)\/?$/i);
+    if (m) {
+      try {
+        return await handleAutoStreamRequest(request, { anilistId: m[1], category: m[2], episode: m[3] });
+      } catch (e) {
+        return json({ success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
+      }
+    }
+
     if (/^\/api\/stream\/resolve\/?$/i.test(path)) {
       try {
         const result = await resolveAutoStream(request);
@@ -289,14 +298,16 @@ export default {
         "nxsha",
       ],
       server1Providers: ["anipm", "pahenime", "anikoto", "anihq"],
-      server2Providers: ["animesalt", "nxsha"],
+      server2Providers: ["animesalt"],
+      server3Providers: ["nxsha"],
       routes: [
         "/api-info",
         "/map/:anilistId",
         "/episodes/:anilistId",
         "/episodes/:provider[/:provider...]/:anilistId?map=true|false&tmdbId=...&season=...",
-        "/watch/auto/:anilistId/sub|dub/:episode?tmdbId=...&season=...&s2Provider=animesalt|nxsha",
-        "/api/stream/resolve?anilistId=...&episode=...&category=sub|dub&tmdbId=...&season=...",
+        "/watch/auto/:anilistId/sub|dub/:episode?server=1|2|3&lang=hin&tmdbId=...&season=...",
+        "/stream/auto/:anilistId/sub|dub/:episode?server=1|2|3&lang=hin",
+        "/api/stream/resolve?anilistId=...&episode=...&category=sub|dub&server=1|2|3&tmdbId=...&season=...",
         "/proxy/hls?url=...&ref=...",
         "/api/animesalt/languages/:episodeId",
         "/api/:provider/download?episodeId=...&server=...&category=sub|dub",

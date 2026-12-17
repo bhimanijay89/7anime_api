@@ -16,7 +16,8 @@ const PROVIDER_TIMEOUT_MS = 20_000;
 
 export const SERVER1_PROVIDERS = ["anipm", "pahenime", "anikoto", "anihq"];
 export const SERVER2_PROVIDER = "animesalt";
-export const SERVER2_PROVIDERS = ["animesalt", "nxsha"];
+export const SERVER2_PROVIDERS = ["animesalt"];
+export const SERVER3_PROVIDER = "nxsha";
 
 function dedupe(key, fn) {
   if (inflight.has(key)) return inflight.get(key);

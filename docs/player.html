@@ -541,8 +541,8 @@
     <div id="serverSwitchBar" style="padding: 10px 18px; border-top: 1px solid var(--border); background: rgba(255,255,255,0.015); display: none; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;">
       <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
         <button class="preset-btn" id="btnServer1" onclick="switchToServer(1)">⚡ Server 1 (Auto Waterfall)</button>
-        <button class="preset-btn" id="btnServer2Salt" onclick="switchToServer2Provider('animesalt')">🌐 Server 2: AnimeSalt</button>
-        <button class="preset-btn" id="btnServer2Nxsha" onclick="switchToServer2Provider('nxsha')">🇮🇳 Server 2: Nxsha</button>
+        <button class="preset-btn" id="btnServer2Salt" onclick="switchToServer(2)">🌐 Server 2: AnimeSalt</button>
+        <button class="preset-btn" id="btnServer3Nxsha" onclick="switchToServer(3)">🇮🇳 Server 3: Nxsha</button>
         <span id="watchdogStatus" style="font-size:12px; color:var(--muted);"></span>
       </div>
       <div id="langPillsBar" style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;"></div>
@@ -801,17 +801,19 @@
   }
 
   function selectServer2Language(code) {
-    if (!autoPlayState?.server2) return;
+    const activeNum = autoPlayState?.activeServer === 3 ? 3 : 2;
+    const serverObj = activeNum === 3 ? autoPlayState?.server3 : autoPlayState?.server2;
+    if (!serverObj) return;
     const prevTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
     const wasPlaying = !video.paused;
     autoPlayState.activeLangCode = code;
     window.activeAnimeSaltLang = code;
-    renderLanguagePills(autoPlayState.server2);
+    renderLanguagePills(serverObj);
 
-    const s2Prov = autoPlayState.server2.provider || "animesalt";
-    const s2Label = s2Prov === "nxsha" ? "Nxsha" : "AnimeSalt";
-    const langUrl = autoPlayState.server2.streamsByLanguage?.[code] || autoPlayState.server2.stream?.proxiedUrl || autoPlayState.server2.stream?.url;
-    if (s2Prov === "animesalt" && autoPlayState.activeServer === 2 && currentHls && Array.isArray(currentHls.audioTracks) && currentHls.audioTracks.length) {
+    const sProv = serverObj.provider || (activeNum === 3 ? "nxsha" : "animesalt");
+    const sLabel = activeNum === 3 ? "Server 3 (Nxsha)" : "Server 2 (AnimeSalt)";
+    const langUrl = serverObj.streamsByLanguage?.[code] || serverObj.stream?.proxiedUrl || serverObj.stream?.url || serverObj.url;
+    if (activeNum === 2 && currentHls && Array.isArray(currentHls.audioTracks) && currentHls.audioTracks.length) {
       const idx = currentHls.audioTracks.findIndex(
         (t) => String(t.lang || "").toLowerCase() === code.toLowerCase()
           || String(t.name || "").toLowerCase().includes(code.toLowerCase())
@@ -824,19 +826,19 @@
       }
     }
 
-    autoPlayState.activeServer = 2;
-    updateServerButtonStyles(2, s2Prov);
+    autoPlayState.activeServer = activeNum;
+    updateServerButtonStyles(activeNum, sProv);
     if (langUrl) {
-      const targetStream = (autoPlayState.server2.streams || []).find((s) => (s.proxiedUrl || s.url) === langUrl || s.languageCode === code);
+      const targetStream = (serverObj.streams || []).find((s) => (s.proxiedUrl || s.url) === langUrl || s.languageCode === code);
       const streamType = targetStream?.type || (langUrl.includes(".mp4") && !langUrl.includes(".m3u8") ? "mp4" : "hls");
       playStream(
         langUrl,
         streamType,
-        `Server 2 (${s2Label} • ${code.toUpperCase()})`,
-        autoPlayState.server2.subtitles || [],
+        `${sLabel} • ${code.toUpperCase()}`,
+        serverObj.subtitles || [],
         { resumeTime: prevTime, autoPlay: wasPlaying || prevTime === 0 }
       );
-      watchdogStatus.innerText = `Playing Server 2 (${s2Label} • ${code})`;
+      watchdogStatus.innerText = `Playing ${sLabel} • ${code}`;
     }
   }
 
@@ -893,10 +895,10 @@
     }
   }
 
-  function updateServerButtonStyles(num, s2Provider = "") {
+  function updateServerButtonStyles(num) {
     const b1 = document.getElementById("btnServer1");
-    const bSalt = document.getElementById("btnServer2Salt");
-    const bNxsha = document.getElementById("btnServer2Nxsha");
+    const b2 = document.getElementById("btnServer2Salt");
+    const b3 = document.getElementById("btnServer3Nxsha");
     const apply = (btn, active) => {
       if (!btn) return;
       btn.style.borderColor = active ? "var(--accent)" : "";
@@ -904,49 +906,54 @@
       btn.style.background = active ? "rgba(129,140,248,0.18)" : "";
     };
     apply(b1, num === 1);
-    const activeS2 = num === 2 ? (s2Provider || autoPlayState?.server2?.provider || "animesalt") : "";
-    apply(bSalt, num === 2 && activeS2 === "animesalt");
-    apply(bNxsha, num === 2 && activeS2 === "nxsha");
+    apply(b2, num === 2);
+    apply(b3, num === 3);
   }
 
-  function switchToServer2Provider(provName) {
-    if (!autoPlayState) return;
-    const candidate = autoPlayState.server2Providers?.[provName] || (autoPlayState.server2?.provider === provName ? autoPlayState.server2 : null);
-    if (candidate?.stream) {
-      autoPlayState.server2 = candidate;
-      autoPlayState.activeLangCode = getDefaultLangCode(candidate) || "hin";
-    } else if (candidate?.error) {
-      watchdogStatus.innerText = `Server 2 (${provName}) unavailable: ${candidate.error}`;
-      return;
-    }
-    switchToServer(2);
-  }
-
-  function switchToServer(num) {
+  async function switchToServer(num) {
     if (!autoPlayState) return;
     clearStallWatchdog();
     autoPlayState.activeServer = num;
+    updateServerButtonStyles(num);
+
     if (num === 1 && autoPlayState.server1?.stream) {
-      updateServerButtonStyles(1);
+      langPillsBar.innerHTML = "";
       const s = autoPlayState.server1.stream;
       const playUrl = s.proxiedUrl || toBrowserPlayableUrl(s.url, s.referer || "");
       playStream(playUrl, s.type || "hls", `Server 1 (${autoPlayState.server1.provider}) — Ep ${autoPlayState.ep}`, autoPlayState.server1.subtitles || []);
       armStallWatchdog(`Server 1: ${autoPlayState.server1.provider}`);
-    } else if (num === 2 && autoPlayState.server2?.stream) {
-      const s2 = autoPlayState.server2;
-      const s2Prov = s2.provider || "animesalt";
-      const s2Label = s2Prov === "nxsha" ? "Nxsha" : "AnimeSalt";
-      updateServerButtonStyles(2, s2Prov);
-      const code = autoPlayState.activeLangCode || getDefaultLangCode(s2);
+      return;
+    }
+
+    if (num === 2 || num === 3) {
+      const slot = num === 2 ? "server2" : "server3";
+      const label = num === 2 ? "Server 2 (AnimeSalt)" : "Server 3 (Nxsha)";
+      if (!autoPlayState[slot]?.stream) {
+        watchdogStatus.innerText = `Loading ${label}...`;
+        try {
+          const r = await fetch(`/watch/auto/${encodeURIComponent(autoPlayState.anilistId)}/${encodeURIComponent(autoPlayState.audio)}/${encodeURIComponent(autoPlayState.ep)}?server=${num}&lang=hin`);
+          const d = await r.json();
+          if (!r.ok || !d?.success) {
+            watchdogStatus.innerText = d?.error || `${label} unavailable (HTTP ${r.status})`;
+            return;
+          }
+          autoPlayState[slot] = d[slot] || d;
+        } catch (err) {
+          watchdogStatus.innerText = `${label} error: ${err.message}`;
+          return;
+        }
+      }
+      const srv = autoPlayState[slot];
+      const code = autoPlayState.activeLangCode && srv.streamsByLanguage?.[autoPlayState.activeLangCode]
+        ? autoPlayState.activeLangCode
+        : getDefaultLangCode(srv);
       autoPlayState.activeLangCode = code;
       window.activeAnimeSaltLang = code || "hin";
-      renderLanguagePills(s2);
-      const url = (code && s2.streamsByLanguage?.[code]) || s2.stream.proxiedUrl || s2.stream.url;
-      const streamType = s2.stream?.type || (url.includes(".mp4") && !url.includes(".m3u8") ? "mp4" : "hls");
-      playStream(url, streamType, `Server 2 (${s2Label} • ${(code || "hin").toUpperCase()}) — Ep ${autoPlayState.ep}`, s2.subtitles || []);
-      watchdogStatus.innerText = `Playing Server 2 (${s2Label} • ${code || "hin"})`;
-    } else if (num === 2) {
-      watchdogStatus.innerText = autoPlayState.server2?.error || "Server 2 unavailable for this episode";
+      renderLanguagePills(srv);
+      const url = (code && srv.streamsByLanguage?.[code]) || srv.stream?.proxiedUrl || srv.stream?.url || srv.url;
+      const streamType = srv.stream?.type || (url.includes(".mp4") && !url.includes(".m3u8") ? "mp4" : "hls");
+      playStream(url, streamType, `${label} • ${(code || "hin").toUpperCase()} — Ep ${autoPlayState.ep}`, srv.subtitles || []);
+      watchdogStatus.innerText = `Playing ${label} (${code || "hin"})`;
     }
   }
 
@@ -958,52 +965,39 @@
 
     const btn = document.getElementById("autoPlayBtn");
     btn.disabled = true;
-    playerTitle.innerText = `Resolving Server 1 Waterfall + Server 2 for AniList ${id} Ep ${ep}...`;
+    playerTitle.innerText = `Resolving Server 1 (JP/EN Waterfall) for AniList ${id} Ep ${ep}...`;
     watchdogStatus.innerText = "Checking Server 1 providers sequentially...";
 
     try {
-      const res = await fetch(`/watch/auto/${encodeURIComponent(id)}/${encodeURIComponent(audio)}/${encodeURIComponent(ep)}`);
+      const res = await fetch(`/watch/auto/${encodeURIComponent(id)}/${encodeURIComponent(audio)}/${encodeURIComponent(ep)}?server=1`);
       const data = await res.json();
       if (!res.ok || !data?.success) {
         watchdogStatus.innerText = data?.error || `HTTP ${res.status}`;
+        document.getElementById("serverSwitchBar").style.display = "flex";
+        autoPlayState = { anilistId: id, ep, audio, activeServer: 1, server1: null, server2: null, server3: null, excluded: [], failoverInFlight: false };
         return;
       }
-      const defaultCode = getDefaultLangCode(data.server2);
       if (data.title) {
         window.activeAnimeId = String(id);
         window.activeAnimeTitle = data.title;
       }
-      window.activeAnimeSaltLang = defaultCode || "hin";
       autoPlayState = {
         anilistId: id,
         ep,
         audio,
         activeServer: 1,
         server1: data.server1,
-        server2: data.server2,
-        server2Providers: data.server2Providers || null,
+        server2: null,
+        server3: null,
         currentProvider: data.server1?.provider || null,
         fallbackProviders: data.server1?.fallbackProviders || [],
         excluded: [],
-        activeLangCode: defaultCode,
+        activeLangCode: "hin",
         failoverInFlight: false,
       };
-      const bSalt = document.getElementById("btnServer2Salt");
-      const bNxsha = document.getElementById("btnServer2Nxsha");
-      if (bSalt) bSalt.style.opacity = data.server2Providers?.animesalt?.stream ? "1" : "0.5";
-      if (bNxsha) bNxsha.style.opacity = data.server2Providers?.nxsha?.stream ? "1" : "0.5";
-      renderLanguagePills(data.server2);
+      langPillsBar.innerHTML = "";
       document.getElementById("serverSwitchBar").style.display = "flex";
-
-      if (data.server1?.stream) {
-        updateServerButtonStyles(1);
-        const s = data.server1.stream;
-        const playUrl = s.proxiedUrl || toBrowserPlayableUrl(s.url, s.referer || "");
-        playStream(playUrl, s.type || "hls", `Server 1 (${data.server1.provider}) — Ep ${ep} (${audio})`, data.server1.subtitles || []);
-        armStallWatchdog(`Server 1: ${data.server1.provider}`);
-      } else if (data.server2?.stream) {
-        switchToServer(2);
-      }
+      switchToServer(1);
     } catch (e) {
       watchdogStatus.innerText = `Error: ${e.message}`;
     } finally {
@@ -1394,12 +1388,14 @@
 
     const btn = document.getElementById("autoDownloadBtn");
     const idleHtml = `<span>⬇️ Download Episode MP4</span>`;
-    const isServer2 = autoPlayState?.activeServer === 2;
-    const activeProv = isServer2
-      ? (autoPlayState?.server2?.provider || "animesalt")
-      : (autoPlayState?.currentProvider || autoPlayState?.server1?.provider || "");
-    const serverParam = (isServer2 || activeProv === "animesalt" || activeProv === "nxsha") ? "2" : "1";
-    const lang = serverParam === "2"
+    const activeSrv = autoPlayState?.activeServer || 1;
+    const serverParam = activeSrv === 3 ? "3" : activeSrv === 2 ? "2" : "1";
+    const activeProv = serverParam === "3"
+      ? "nxsha"
+      : serverParam === "2"
+        ? "animesalt"
+        : (autoPlayState?.currentProvider || autoPlayState?.server1?.provider || "");
+    const lang = (serverParam === "2" || serverParam === "3")
       ? (autoPlayState?.activeLangCode || window.activeAnimeSaltLang || "hin")
       : "";
 
@@ -1432,9 +1428,8 @@
     const audio = document.getElementById("audioSelect").value || "sub";
     const quality = document.getElementById("dlQualitySelect")?.value || "720p";
     const isCustom = providerKey === "custom";
-    const isServer2Prov = providerKey === "animesalt" || providerKey === "nxsha";
-    const modalServer = isServer2Prov ? "2" : "1";
-    const saltCode = isServer2Prov
+    const modalServer = providerKey === "nxsha" ? "3" : providerKey === "animesalt" ? "2" : "1";
+    const saltCode = (modalServer === "2" || modalServer === "3")
       ? (window.activeAnimeSaltLang || getDefaultLangCode(data) || "hin")
       : "";
     const knownTitle = isCustom ? "Custom Video" : (getResolvedTitleForId(id) || "Anime");
@@ -1562,26 +1557,29 @@
     clearStallWatchdog();
     if ((p === "animesalt" || p === "nxsha") && item.availableLanguages?.length) {
       const defCode = getDefaultLangCode(item) || "hin";
+      const srvNum = p === "nxsha" ? 3 : 2;
+      const srvObj = {
+        provider: p,
+        stream: { url: item.streamUrl, proxiedUrl: item.playableUrl },
+        streams: item.streams || [],
+        subtitles: item.subtitles || [],
+        defaultLanguage: defCode,
+        availableLanguages: item.availableLanguages,
+        streamsByLanguage: item.streamsByLanguage,
+      };
       window.activeAnimeSaltLang = defCode;
       autoPlayState = {
         anilistId: item.id,
         ep: item.ep,
         audio: item.audio,
-        activeServer: 2,
+        activeServer: srvNum,
         server1: null,
-        server2: {
-          provider: p,
-          stream: { url: item.streamUrl, proxiedUrl: item.playableUrl },
-          streams: item.streams || [],
-          subtitles: item.subtitles || [],
-          defaultLanguage: defCode,
-          availableLanguages: item.availableLanguages,
-          streamsByLanguage: item.streamsByLanguage,
-        },
+        server2: srvNum === 2 ? srvObj : null,
+        server3: srvNum === 3 ? srvObj : null,
         activeLangCode: defCode,
       };
-      renderLanguagePills(autoPlayState.server2);
-      updateServerButtonStyles(2, p);
+      renderLanguagePills(srvObj);
+      updateServerButtonStyles(srvNum);
       document.getElementById("serverSwitchBar").style.display = "flex";
     } else {
       autoPlayState = null;

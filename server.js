@@ -106,7 +106,7 @@ async function handleDownload(req, res) {
     const serverNum = (parsedUrl.searchParams.get("server") || "").trim();
     const multiLang = (parsedUrl.searchParams.get("multiLang") || "").trim();
     const titleParam = (parsedUrl.searchParams.get("title") || "").trim();
-    const lang = parsedUrl.searchParams.get("lang") || ((serverNum === "2" || provider === "animesalt" || provider === "nxsha") ? "hin" : "");
+    const lang = parsedUrl.searchParams.get("lang") || ((serverNum === "2" || serverNum === "3" || provider === "animesalt" || provider === "nxsha") ? "hin" : "");
     const quality = (parsedUrl.searchParams.get("quality") || "720p").trim().toLowerCase();
     const mode = (parsedUrl.searchParams.get("mode") || "").trim().toLowerCase();
     const streamUrl = parsedUrl.searchParams.get("url");

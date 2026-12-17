@@ -172,17 +172,19 @@ if (!fs.existsSync(DOWNLOAD_TEMP_DIR)) {
 }
 
 export const SERVER1_DOWNLOAD_POOL = ["anipm", "pahenime", "anikoto", "anihq"];
-export const SERVER2_DOWNLOAD_POOL = ["animesalt", "nxsha"];
-export const PROVIDER_PRIORITY = [...SERVER1_DOWNLOAD_POOL, ...SERVER2_DOWNLOAD_POOL];
+export const SERVER2_DOWNLOAD_POOL = ["animesalt"];
+export const SERVER3_DOWNLOAD_POOL = ["nxsha"];
+export const PROVIDER_PRIORITY = [...SERVER1_DOWNLOAD_POOL, ...SERVER2_DOWNLOAD_POOL, ...SERVER3_DOWNLOAD_POOL];
 
 const MULTI_LANG_CODES = new Set([
   "hin", "tam", "tel", "mal", "ben", "mar", "eng", "kan", "kor", "fra", "spa", "multi"
 ]);
 
 /**
- * Strictly isolates Server 2 (Hindi / multi-language: animesalt -> nxsha) from
- * Server 1 (standard sub/dub: anipm -> pahenime -> anikoto -> anihq) so fallback
- * never crosses between Server 1 and Server 2 pools.
+ * Strictly isolates the 3 servers for MP4 downloads:
+ * - server=1 -> ["anipm", "pahenime", "anikoto", "anihq"] ONLY (SUB/DUB)
+ * - server=2 -> ["animesalt"] ONLY (Hindi default / multi-lang)
+ * - server=3 -> ["nxsha"] ONLY (cached AniList -> TMDB multi-lang)
  */
 export function resolveDownloadPool({ server = "", provider = "", lang = "", multiLang = false } = {}) {
   let normProv = String(provider || "").trim().toLowerCase();
@@ -192,22 +194,26 @@ export function resolveDownloadPool({ server = "", provider = "", lang = "", mul
   const normServer = String(server || "").trim();
   const isMultiFlag = multiLang === true || multiLang === "1" || String(multiLang).toLowerCase() === "true";
   const isMultiLangCode = Boolean(normLang && MULTI_LANG_CODES.has(normLang));
-  const isServer2Prov = SERVER2_DOWNLOAD_POOL.includes(normProv);
-  const isServer1Prov = SERVER1_DOWNLOAD_POOL.includes(normProv);
 
-  const isServer2 = normServer === "2" || isServer2Prov || isMultiFlag || isMultiLangCode;
-  if (isServer2 && normServer !== "1") {
-    const ordered = isServer2Prov
-      ? [normProv, ...SERVER2_DOWNLOAD_POOL.filter((p) => p !== normProv)]
-      : [...SERVER2_DOWNLOAD_POOL];
+  if (normServer === "3" || (normServer !== "1" && normServer !== "2" && normProv === "nxsha")) {
     return {
-      poolMode: "server2",
-      preferredProvider: isServer2Prov ? normProv : null,
+      poolMode: "server3",
+      preferredProvider: "nxsha",
       normalizedLang: normLang || "hin",
-      providersToTry: ordered,
+      providersToTry: [...SERVER3_DOWNLOAD_POOL],
     };
   }
 
+  if (normServer === "2" || (normServer !== "1" && (normProv === "animesalt" || isMultiFlag || isMultiLangCode))) {
+    return {
+      poolMode: "server2",
+      preferredProvider: "animesalt",
+      normalizedLang: normLang || "hin",
+      providersToTry: [...SERVER2_DOWNLOAD_POOL],
+    };
+  }
+
+  const isServer1Prov = SERVER1_DOWNLOAD_POOL.includes(normProv);
   const ordered = isServer1Prov
     ? [normProv, ...SERVER1_DOWNLOAD_POOL.filter((p) => p !== normProv)]
     : [...SERVER1_DOWNLOAD_POOL];
@@ -641,6 +647,19 @@ export async function resolveOrAwaitEpisodeMp4(anilistId, episode, audio = "sub"
 export function serveMp4File(req, res, filePath, downloadFilename) {
   const stat = fs.statSync(filePath);
   const fileSize = stat.size;
+  // Guard against ever serving raw .m3u8 text, HTML, or JSON as video/mp4
+  const headFd = fs.openSync(filePath, "r");
+  const headBuf = Buffer.alloc(16);
+  try {
+    fs.readSync(headFd, headBuf, 0, 16, 0);
+  } finally {
+    fs.closeSync(headFd);
+  }
+  const headText = headBuf.toString("utf8").replace(/^\uFEFF/, "").trimStart();
+  const hasFtyp = fileSize >= 1024 && headBuf.subarray(4, 8).toString("ascii") === "ftyp";
+  if (!hasFtyp || headText.startsWith("#EXTM3U") || headText.startsWith("{") || headText.startsWith("<")) {
+    throw Object.assign(new Error("Refusing to serve invalid non-MP4 payload as video/mp4"), { status: 500 });
+  }
   const range = req.headers.range;
 
   const sanitizedFilename = (downloadFilename || path.basename(filePath))
