@@ -15,33 +15,44 @@ const UA =
 const LANGUAGE_INFO = {
   hi: { code: "hi", label: "Hindi", name: "Hindi" },
   hin: { code: "hi", label: "Hindi", name: "Hindi" },
-  jpn: { code: "jpn", label: "Japanese", name: "Japanese" },
-  eng: { code: "eng", label: "English", name: "English" },
-  tam: { code: "tam", label: "Tamil", name: "Tamil" },
-  tel: { code: "tel", label: "Telugu", name: "Telugu" },
-  ben: { code: "ben", label: "Bengali", name: "Bengali" },
-  mal: { code: "mal", label: "Malayalam", name: "Malayalam" },
-  kan: { code: "kan", label: "Kannada", name: "Kannada" },
-  mar: { code: "mar", label: "Marathi", name: "Marathi" },
-  kor: { code: "kor", label: "Korean", name: "Korean" },
-  fra: { code: "fra", label: "French", name: "French" },
-  spa: { code: "spa", label: "Spanish", name: "Spanish" },
+  en: { code: "en", label: "English", name: "English" },
+  eng: { code: "en", label: "English", name: "English" },
+  ja: { code: "ja", label: "Japanese", name: "Japanese" },
+  jpn: { code: "ja", label: "Japanese", name: "Japanese" },
+  ta: { code: "ta", label: "Tamil", name: "Tamil" },
+  tam: { code: "ta", label: "Tamil", name: "Tamil" },
+  te: { code: "te", label: "Telugu", name: "Telugu" },
+  tel: { code: "te", label: "Telugu", name: "Telugu" },
+  kn: { code: "kn", label: "Kannada", name: "Kannada" },
+  kan: { code: "kn", label: "Kannada", name: "Kannada" },
+  ml: { code: "ml", label: "Malayalam", name: "Malayalam" },
+  mal: { code: "ml", label: "Malayalam", name: "Malayalam" },
+  bn: { code: "bn", label: "Bengali", name: "Bengali" },
+  ben: { code: "bn", label: "Bengali", name: "Bengali" },
+  mr: { code: "mr", label: "Marathi", name: "Marathi" },
+  mar: { code: "mr", label: "Marathi", name: "Marathi" },
+  ko: { code: "ko", label: "Korean", name: "Korean" },
+  kor: { code: "ko", label: "Korean", name: "Korean" },
+  fr: { code: "fr", label: "French", name: "French" },
+  fra: { code: "fr", label: "French", name: "French" },
+  es: { code: "es", label: "Spanish", name: "Spanish" },
+  spa: { code: "es", label: "Spanish", name: "Spanish" },
   multi: { code: "multi", label: "Multi-Audio", name: "Multi-Audio" },
 };
 
 const LANGUAGE_PATTERNS = [
   [/\b(?:hindi|hin|hi-in|hi)\b/i, "hi"],
-  [/\b(?:japanese|jpn|ja|jp|original\s*audio|vo)\b/i, "jpn"],
-  [/\b(?:english|eng|en)\b/i, "eng"],
-  [/\b(?:tamil|tam|ta)\b/i, "tam"],
-  [/\b(?:telugu|tel|te)\b/i, "tel"],
-  [/\b(?:bengali|bangla|ben|bn)\b/i, "ben"],
-  [/\b(?:malayalam|mal|ml)\b/i, "mal"],
-  [/\b(?:kannada|kan|kn)\b/i, "kan"],
-  [/\b(?:marathi|mar|mr)\b/i, "mar"],
-  [/\b(?:korean|kor|ko)\b/i, "kor"],
-  [/\b(?:french|fra|fre|fr)\b/i, "fra"],
-  [/\b(?:spanish|spa|es)\b/i, "spa"],
+  [/\b(?:english|eng|en)\b/i, "en"],
+  [/\b(?:japanese|jpn|ja|jp|original\s*audio|vo)\b/i, "ja"],
+  [/\b(?:tamil|tam|ta)\b/i, "ta"],
+  [/\b(?:telugu|tel|te)\b/i, "te"],
+  [/\b(?:kannada|kan|kn)\b/i, "kn"],
+  [/\b(?:malayalam|mal|ml)\b/i, "ml"],
+  [/\b(?:bengali|bangla|ben|bn)\b/i, "bn"],
+  [/\b(?:marathi|mar|mr)\b/i, "mr"],
+  [/\b(?:korean|kor|ko)\b/i, "ko"],
+  [/\b(?:french|fra|fre|fr)\b/i, "fr"],
+  [/\b(?:spanish|spa|es)\b/i, "es"],
 ];
 
 let activeKey = DEFAULT_KEY;
@@ -195,12 +206,20 @@ function normalizeLangCode(raw) {
 }
 
 function detectLanguageInfo(source, server) {
+  const explicitRaw = [source.lang, source.language].filter((v) => typeof v === "string" && v.trim()).join(" ");
   const fields = [source.lang, source.language, source.label, source.quality, server?.name]
     .filter(Boolean)
     .join(" ");
   const code = normalizeLangCode(fields);
   if (code && LANGUAGE_INFO[code]) return LANGUAGE_INFO[code];
   if (/multi/i.test(fields)) return LANGUAGE_INFO.multi;
+  if (explicitRaw && !/^\d+p?$/i.test(explicitRaw.trim())) {
+    const clean = explicitRaw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "");
+    if (clean && clean !== "sub" && clean !== "dub" && clean !== "auto" && clean !== "default") {
+      const label = explicitRaw.trim().replace(/\b\w/g, (c) => c.toUpperCase());
+      return { code: clean, label, name: label };
+    }
+  }
   return null;
 }
 
@@ -310,9 +329,9 @@ async function extractNxshaSources(tmdbId, type, season, episode, imdbId = "") {
 
     const orderedServers = [...servers]
       .sort((a, b) => serverReliabilityScore(b.name || b.scraper) - serverReliabilityScore(a.name || a.scraper))
-      .slice(0, 10);
+      .slice(0, 16);
 
-    const fetched = await pool(orderedServers, 8, async (server) => {
+    const fetched = await pool(orderedServers, 10, async (server) => {
       try {
         const srcRes = await apiGet(
           apiBase,
@@ -412,16 +431,27 @@ async function extractNxshaSources(tmdbId, type, season, episode, imdbId = "") {
 const LANG_PRIORITY = {
   hi: 0,
   hin: 0,
+  en: 1,
   eng: 1,
+  ja: 2,
   jpn: 2,
+  ta: 3,
   tam: 3,
+  te: 4,
   tel: 4,
+  kn: 5,
   kan: 5,
+  ml: 6,
   mal: 6,
+  bn: 7,
   ben: 7,
+  mr: 8,
   mar: 8,
+  ko: 9,
   kor: 9,
+  fr: 10,
   fra: 10,
+  es: 11,
   spa: 11,
   multi: 90,
 };
@@ -439,22 +469,25 @@ function buildAvailableLanguages(items) {
     const label = LANGUAGE_INFO[item.languageCode]?.label || item.language || item.languageCode.toUpperCase();
     list.push({ code: item.languageCode, label, name: label });
   }
-  // Always prioritize Hindi ('hi') first at index 0, followed by English, Japanese, Tamil, Telugu, Kannada, Malayalam, etc.
+  // Always prioritize Hindi ('hi') first at index 0, followed by English ('en'), Japanese ('ja'), Tamil ('ta'), Telugu ('te'), etc.
   list.sort((a, b) => langPriorityScore(a.code) - langPriorityScore(b.code));
   return list;
 }
 
 function pickDefaultLangCode(availableLanguages, requestedLang = "", audio = "sub") {
   if (requestedLang) {
-    const normReq = normalizeLangCode(requestedLang) || requestedLang.toLowerCase();
-    const matched = availableLanguages.find((l) => l.code === normReq || l.name.toLowerCase() === requestedLang.toLowerCase());
+    const cleanReq = String(requestedLang).trim().toLowerCase();
+    const normReq = normalizeLangCode(cleanReq) || cleanReq;
+    const matched = availableLanguages.find(
+      (l) => l.code === normReq || l.code === cleanReq || l.name.toLowerCase() === cleanReq
+    );
     if (matched) return matched.code;
   }
   if (availableLanguages.some((l) => l.code === "hi")) return "hi";
   if (audio === "dub") {
-    return (availableLanguages.find((l) => l.code === "eng") ?? availableLanguages.find((l) => l.code === "jpn") ?? availableLanguages[0])?.code ?? null;
+    return (availableLanguages.find((l) => l.code === "en") ?? availableLanguages.find((l) => l.code === "ja") ?? availableLanguages[0])?.code ?? null;
   }
-  return (availableLanguages.find((l) => l.code === "eng") ?? availableLanguages.find((l) => l.code === "jpn") ?? availableLanguages[0])?.code ?? null;
+  return (availableLanguages.find((l) => l.code === "en") ?? availableLanguages.find((l) => l.code === "ja") ?? availableLanguages[0])?.code ?? null;
 }
 
 function parseWatchToken(rawToken, queryEp = "") {
@@ -666,6 +699,7 @@ async function handleWatch(request, rawId, rawAudio, rawEpToken) {
   const streams = enriched.map((item) => {
     const isCurrentActive = item === activeItem;
     const streamLang = item.languageCode || defaultLanguage || null;
+    const streamLabel = item.language || LANGUAGE_INFO[streamLang]?.label || (streamLang ? streamLang.toUpperCase() : "Default");
     return {
       url: item.proxiedUrl,
       proxiedUrl: item.proxiedUrl,
@@ -676,6 +710,7 @@ async function handleWatch(request, rawId, rawAudio, rawEpToken) {
       serverName: item.server,
       audio,
       lang: streamLang,
+      label: streamLabel,
       selectedLanguage: defaultLanguage,
       isDefaultAudio: isCurrentActive,
       quality: item.quality,

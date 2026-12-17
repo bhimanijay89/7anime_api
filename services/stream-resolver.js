@@ -151,9 +151,11 @@ async function verifyServer1Playable(stream, provider, signal) {
 }
 
 const MERGED_LANG_LABELS = {
-  hi: "Hindi", hin: "Hindi", jpn: "Japanese", tam: "Tamil", tel: "Telugu", eng: "English",
-  mal: "Malayalam", kan: "Kannada", ben: "Bengali", mar: "Marathi", kor: "Korean",
-  fra: "French", spa: "Spanish", zho: "Chinese", deu: "German", por: "Portuguese",
+  hi: "Hindi", hin: "Hindi", en: "English", eng: "English", ja: "Japanese", jpn: "Japanese",
+  ta: "Tamil", tam: "Tamil", te: "Telugu", tel: "Telugu", kn: "Kannada", kan: "Kannada",
+  ml: "Malayalam", mal: "Malayalam", bn: "Bengali", ben: "Bengali", mr: "Marathi", mar: "Marathi",
+  ko: "Korean", kor: "Korean", fr: "French", fra: "French", es: "Spanish", spa: "Spanish",
+  zh: "Chinese", zho: "Chinese", de: "German", deu: "German", pt: "Portuguese", por: "Portuguese",
 };
 
 function mergeAvailableLanguages(...sources) {
@@ -281,7 +283,11 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
       name: l.name || l.label || MERGED_LANG_LABELS[l.code] || l.code?.toUpperCase(),
     }))
     .sort((a, b) => {
-      const order = { hi: 0, hin: 0, eng: 1, jpn: 2, tam: 3, tel: 4, kan: 5, mal: 6, ben: 7, mar: 8, kor: 9, fra: 10, spa: 11 };
+      const order = {
+        hi: 0, hin: 0, en: 1, eng: 1, ja: 2, jpn: 2, ta: 3, tam: 3, te: 4, tel: 4,
+        kn: 5, kan: 5, ml: 6, mal: 6, bn: 7, ben: 7, mr: 8, mar: 8, ko: 9, kor: 9,
+        fr: 10, fra: 10, es: 11, spa: 11,
+      };
       return (order[a.code] ?? 99) - (order[b.code] ?? 99);
     });
 
@@ -336,8 +342,24 @@ export async function resolveAutoStream(request, params = {}) {
   const rawServer = String(params.server ?? url.searchParams.get("server") ?? "").trim();
   const serverNum = rawServer === "2" ? 2 : rawServer === "3" ? 3 : rawServer === "1" || rawServer === "" ? 1 : 0;
   const rawLang = String(url.searchParams.get("lang") || "").trim().toLowerCase();
+  const normNxshaLang = (code) => {
+    if (!code) return "hi";
+    if (/^(?:hi|hin|hindi|hi-in)$/i.test(code)) return "hi";
+    if (/^(?:en|eng|english)$/i.test(code)) return "en";
+    if (/^(?:ja|jpn|jp|japanese)$/i.test(code)) return "ja";
+    if (/^(?:ta|tam|tamil)$/i.test(code)) return "ta";
+    if (/^(?:te|tel|telugu)$/i.test(code)) return "te";
+    if (/^(?:kn|kan|kannada)$/i.test(code)) return "kn";
+    if (/^(?:ml|mal|malayalam)$/i.test(code)) return "ml";
+    if (/^(?:bn|ben|bengali|bangla)$/i.test(code)) return "bn";
+    if (/^(?:mr|mar|marathi)$/i.test(code)) return "mr";
+    if (/^(?:ko|kor|korean)$/i.test(code)) return "ko";
+    if (/^(?:fr|fra|fre|french)$/i.test(code)) return "fr";
+    if (/^(?:es|spa|spanish)$/i.test(code)) return "es";
+    return code;
+  };
   const lang = serverNum === 3
-    ? (rawLang ? (/^(?:hin|hindi|hi-in|hi)$/i.test(rawLang) ? "hi" : rawLang) : "hi")
+    ? normNxshaLang(rawLang)
     : (rawLang || (serverNum === 2 ? "hin" : ""));
   const routeImdb = /^tt\d+$/i.test(rawAnilistId) ? rawAnilistId.toLowerCase() : "";
   const tmdbId = String(url.searchParams.get("tmdbId") || "").trim();

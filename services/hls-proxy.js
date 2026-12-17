@@ -101,19 +101,37 @@ export function buildHlsProxyUrl(origin, targetUrl, referer = "", ua = "", lang 
 const HLS_LANG_REGEX = {
   hi: /\b(?:hi|hin|hindi|hi-in)\b/i,
   hin: /\b(?:hi|hin|hindi|hi-in)\b/i,
-  eng: /\b(?:eng|en|english)\b/i,
-  jpn: /\b(?:jpn|ja|jp|japanese|original)\b/i,
-  tam: /\b(?:tam|ta|tamil)\b/i,
-  tel: /\b(?:tel|te|telugu)\b/i,
-  kan: /\b(?:kan|kn|kannada)\b/i,
-  mal: /\b(?:mal|ml|malayalam)\b/i,
-  ben: /\b(?:ben|bn|bengali|bangla)\b/i,
-  mar: /\b(?:mar|mr|marathi)\b/i,
+  en: /\b(?:en|eng|english)\b/i,
+  eng: /\b(?:en|eng|english)\b/i,
+  ja: /\b(?:ja|jpn|jp|japanese|original)\b/i,
+  jpn: /\b(?:ja|jpn|jp|japanese|original)\b/i,
+  ta: /\b(?:ta|tam|tamil)\b/i,
+  tam: /\b(?:ta|tam|tamil)\b/i,
+  te: /\b(?:te|tel|telugu)\b/i,
+  tel: /\b(?:te|tel|telugu)\b/i,
+  kn: /\b(?:kn|kan|kannada)\b/i,
+  kan: /\b(?:kn|kan|kannada)\b/i,
+  ml: /\b(?:ml|mal|malayalam)\b/i,
+  mal: /\b(?:ml|mal|malayalam)\b/i,
+  bn: /\b(?:bn|ben|bengali|bangla)\b/i,
+  ben: /\b(?:bn|ben|bengali|bangla)\b/i,
+  mr: /\b(?:mr|mar|marathi)\b/i,
+  mar: /\b(?:mr|mar|marathi)\b/i,
+  ko: /\b(?:ko|kor|korean)\b/i,
+  fr: /\b(?:fr|fra|fre|french)\b/i,
+  es: /\b(?:es|spa|spanish)\b/i,
 };
 
 function normalizeTagLang(raw) {
   const s = String(raw || "").trim().toLowerCase();
-  return /^(?:hi|hin|hindi|hi-in)$/i.test(s) ? "hi" : s;
+  if (/^(?:hi|hin|hindi|hi-in)$/i.test(s)) return "hi";
+  if (/^(?:en|eng|english)$/i.test(s)) return "en";
+  if (/^(?:ja|jpn|jp|japanese)$/i.test(s)) return "ja";
+  if (/^(?:ta|tam|tamil)$/i.test(s)) return "ta";
+  if (/^(?:te|tel|telugu)$/i.test(s)) return "te";
+  if (/^(?:kn|kan|kannada)$/i.test(s)) return "kn";
+  if (/^(?:ml|mal|malayalam)$/i.test(s)) return "ml";
+  return s;
 }
 
 function matchesAudioTagLang(line, langCode) {

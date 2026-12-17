@@ -23,24 +23,37 @@ const LANG_DISPLAY_NAMES = {
   "hi-in": "Hindi",
   hin: "Hindi",
   hindi: "Hindi",
+  ta: "Tamil",
   tam: "Tamil",
   tamil: "Tamil",
+  te: "Telugu",
   tel: "Telugu",
   telugu: "Telugu",
+  ml: "Malayalam",
   mal: "Malayalam",
   malayalam: "Malayalam",
+  bn: "Bengali",
   ben: "Bengali",
   bengali: "Bengali",
+  mr: "Marathi",
   mar: "Marathi",
   marathi: "Marathi",
+  kn: "Kannada",
   kan: "Kannada",
   kannada: "Kannada",
+  en: "English",
   eng: "English",
   english: "English",
+  ja: "Japanese",
+  jpn: "Japanese",
+  japanese: "Japanese",
+  ko: "Korean",
   kor: "Korean",
   korean: "Korean",
+  fr: "French",
   fra: "French",
   french: "French",
+  es: "Spanish",
   spa: "Spanish",
   spanish: "Spanish",
   multi: "Multi-Audio",
@@ -179,7 +192,8 @@ export const SERVER3_DOWNLOAD_POOL = ["nxsha"];
 export const PROVIDER_PRIORITY = [...SERVER1_DOWNLOAD_POOL, ...SERVER2_DOWNLOAD_POOL, ...SERVER3_DOWNLOAD_POOL];
 
 const MULTI_LANG_CODES = new Set([
-  "hi", "hi-in", "hin", "tam", "tel", "mal", "ben", "mar", "eng", "kan", "kor", "fra", "spa", "multi"
+  "hi", "hi-in", "hin", "ta", "tam", "te", "tel", "ml", "mal", "bn", "ben", "mr", "mar",
+  "en", "eng", "ja", "jpn", "kn", "kan", "ko", "kor", "fr", "fra", "es", "spa", "multi"
 ]);
 
 /**

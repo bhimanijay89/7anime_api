@@ -240,6 +240,32 @@
       border-color: var(--accent);
       color: var(--accent);
     }
+    .row-lang-pills {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+      margin-top: 6px;
+    }
+    .row-lang-pill {
+      background: rgba(255,255,255,0.06);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 2px 7px;
+      border-radius: 12px;
+      font-size: 11px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .row-lang-pill:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .row-lang-pill.active {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: rgba(129,140,248,0.2);
+      font-weight: 700;
+    }
 
     /* Manual Play Input */
     .manual-row {
@@ -764,9 +790,19 @@
   });
 
   const PLAYER_LANG_LABELS = {
-    hi: "Hindi", hin: "Hindi", tam: "Tamil", tel: "Telugu", mal: "Malayalam",
-    ben: "Bengali", mar: "Marathi", kan: "Kannada", eng: "English",
-    kor: "Korean", fra: "French", spa: "Spanish", multi: "Multi-Audio"
+    hi: "Hindi", hin: "Hindi",
+    en: "English", eng: "English",
+    ja: "Japanese", jpn: "Japanese",
+    ta: "Tamil", tam: "Tamil",
+    te: "Telugu", tel: "Telugu",
+    kn: "Kannada", kan: "Kannada",
+    ml: "Malayalam", mal: "Malayalam",
+    bn: "Bengali", ben: "Bengali",
+    mr: "Marathi", mar: "Marathi",
+    ko: "Korean", kor: "Korean",
+    fr: "French", fra: "French",
+    es: "Spanish", spa: "Spanish",
+    multi: "Multi-Audio"
   };
 
   function getResolvedTitleForId(id) {
@@ -1056,9 +1092,10 @@
       if (isHindiReq) {
         return tl === "hi" || tl === "hin" || tl === "hi-in" || tn.includes("hindi");
       }
-      const fullName = (PLAYER_LANG_LABELS[rawCode] || (rawCode === "jpn" ? "Japanese" : rawCode)).toLowerCase();
-      const short2 = rawCode === "eng" ? "en" : rawCode === "jpn" ? "ja" : rawCode;
-      return tl === rawCode || tl === short2 || tn.includes(fullName) || tn === rawCode;
+      const fullName = (PLAYER_LANG_LABELS[rawCode] || rawCode).toLowerCase();
+      const aliasMap = { en: "eng", eng: "en", ja: "jpn", jpn: "ja", ta: "tam", tam: "ta", te: "tel", tel: "te", kn: "kan", kan: "kn", ml: "mal", mal: "ml" };
+      const alt = aliasMap[rawCode] || rawCode;
+      return tl === rawCode || tl === alt || tn.includes(fullName) || tn === rawCode;
     });
   }
 
@@ -1086,10 +1123,10 @@
       const mapped = tracks.map((t, i) => {
         const rawCode = String(t.lang || t.name || `trk${i}`).trim().toLowerCase();
         const normCode = /\b(?:hi|hin|hindi|hi-in)\b/i.test(rawCode) ? hinCode
-          : /\b(?:eng|en|english)\b/i.test(rawCode) ? "eng"
-          : /\b(?:jpn|ja|jp|japanese)\b/i.test(rawCode) ? "jpn"
-          : /\b(?:tam|ta|tamil)\b/i.test(rawCode) ? "tam"
-          : /\b(?:tel|te|telugu)\b/i.test(rawCode) ? "tel"
+          : /\b(?:eng|en|english)\b/i.test(rawCode) ? "en"
+          : /\b(?:jpn|ja|jp|japanese)\b/i.test(rawCode) ? "ja"
+          : /\b(?:tam|ta|tamil)\b/i.test(rawCode) ? "ta"
+          : /\b(?:tel|te|telugu)\b/i.test(rawCode) ? "te"
           : rawCode.slice(0, 3);
         const label = PLAYER_LANG_LABELS[normCode] || t.name || normCode.toUpperCase();
         return { code: normCode, name: label, label };
@@ -1344,14 +1381,22 @@
         serverName
       };
 
-      const langsSummary = Array.isArray(res.availableLanguages) && res.availableLanguages.length
-        ? ` • ${res.availableLanguages.map((l) => l.name || l.label || l.code).slice(0, 4).join(", ")}`
+      const defLang = getDefaultLangCode(res) || (p === "nxsha" ? "hi" : "hin");
+      const rowLangHtml = Array.isArray(res.availableLanguages) && res.availableLanguages.length
+        ? `<div class="row-lang-pills" id="row-langs-${p}">${res.availableLanguages.map((l) => {
+            const isAct = l.code === defLang;
+            const lbl = l.name || l.label || l.code;
+            return `<button type="button" class="row-lang-pill${isAct ? " active" : ""}" data-lang="${escapeHtml(l.code)}" onclick="switchRowLanguage('${p}', '${escapeHtml(l.code)}')">${escapeHtml(lbl)} (${escapeHtml(l.code)})</button>`;
+          }).join("")}</div>`
         : "";
       row.innerHTML = `
         <td><strong>${p}</strong></td>
         <td><span class="status-badge ${badgeClass}">● Ready</span></td>
         <td><strong>${typeLabel}</strong></td>
-        <td>${serverName} (${res.streams.length} stream${res.streams.length > 1 ? 's' : ''}${escapeHtml(langsSummary)})</td>
+        <td>
+          <div>${serverName} (${res.streams.length} stream${res.streams.length > 1 ? 's' : ''})</div>
+          ${rowLangHtml}
+        </td>
         <td>
           <div class="action-links">
             <button class="play-btn" onclick="playScannedProvider('${p}')">
@@ -1776,12 +1821,44 @@
     });
   }
 
-  function playScannedProvider(p) {
+  function switchRowLanguage(p, code) {
+    const item = window.providerScanResults?.[p];
+    if (!item) return;
+    item.defaultLanguage = code;
+    window.activeAnimeSaltLang = code;
+
+    const pillContainer = document.getElementById(`row-langs-${p}`);
+    if (pillContainer) {
+      for (const btn of pillContainer.querySelectorAll(".row-lang-pill")) {
+        btn.classList.toggle("active", btn.getAttribute("data-lang") === code);
+      }
+    }
+
+    const langUrl = item.streamsByLanguage?.[code];
+    if (langUrl) {
+      item.streamUrl = normalizePlayableUrl(langUrl);
+      item.playableUrl = toBrowserPlayableUrl(langUrl, "");
+    }
+
+    if (autoPlayState && ((p === "nxsha" && autoPlayState.activeServer === 3) || (p === "animesalt" && autoPlayState.activeServer === 2))) {
+      selectServer2Language(code);
+      return;
+    }
+    playScannedProvider(p, code);
+  }
+
+  function playScannedProvider(p, overrideLang = "") {
     const item = window.providerScanResults?.[p];
     if (!item) return;
     clearStallWatchdog();
     if ((p === "animesalt" || p === "nxsha") && item.availableLanguages?.length) {
-      const defCode = getDefaultLangCode(item) || (p === "nxsha" ? "hi" : "hin");
+      const defCode = overrideLang || getDefaultLangCode(item) || (p === "nxsha" ? "hi" : "hin");
+      const targetUrl = item.streamsByLanguage?.[defCode] || item.playableUrl || item.streamUrl;
+      item.defaultLanguage = defCode;
+      if (targetUrl) {
+        item.streamUrl = normalizePlayableUrl(targetUrl);
+        item.playableUrl = toBrowserPlayableUrl(targetUrl, "");
+      }
       const srvNum = p === "nxsha" ? 3 : 2;
       const srvObj = {
         provider: p,
@@ -1809,7 +1886,7 @@
     } else {
       autoPlayState = null;
     }
-    playStream(item.playableUrl || item.streamUrl, item.type, `${p} - Episode ${item.ep} (${item.audio})`, item.subtitles || []);
+    playStream(item.playableUrl || item.streamUrl, item.type, `${p} - Episode ${item.ep} (${item.audio})${overrideLang ? ` • ${overrideLang.toUpperCase()}` : ""}`, item.subtitles || []);
   }
 
   function copyScannedUrl(p) {
