@@ -606,6 +606,9 @@
       <button type="button" class="btn-main" style="background: linear-gradient(135deg, #0ea5e9, #6366f1);" id="scanBtn" onclick="scanAllProviders()">
         <span>⚡ Scan 6 Providers</span>
       </button>
+      <button type="button" class="btn-main" style="background: linear-gradient(135deg, #10b981, #059669);" id="scanNxshaBtn" onclick="scanNxshaOnly()">
+        <span>⚡ Scan Nxsha</span>
+      </button>
       <button type="button" id="autoDownloadBtn" class="dl-btn" style="padding: 11px 18px; border-radius: 8px; font-size: 13px;" onclick="triggerAutoDownload()">
         <span>⬇️ Download Episode MP4</span>
       </button>
@@ -1201,6 +1204,9 @@
         if (imdbId) u.searchParams.set("imdbId", imdbId);
         watchPath = `${u.pathname}${u.search}`;
       } else {
+        if (!String(id || "").trim()) {
+          return { provider, status: "needs_anilist", error: "Needs AniList ID" };
+        }
         const epRes = await fetch(`/episodes/${provider}/${id}?map=false`, {
           signal: AbortSignal.timeout(timeoutMs),
         });
@@ -1250,6 +1256,146 @@
     }
   }
 
+  function renderProviderScanRow(p, res, id, ep, audio) {
+    const row = document.getElementById(`row-${p}`);
+    if (!row) return false;
+
+    if (res.status === "ok") {
+      const firstStream = res.streams[0];
+      const firstEmbed = res.embeds?.[0];
+      const hasHls = res.streams.some(s => s.type === "hls" || (s.url && s.url.includes(".m3u8")));
+
+      const primary = firstStream || firstEmbed;
+      const type = primary.type || (hasHls ? "hls" : "embed");
+      const streamUrl = primary.url || primary.embed || "";
+      const serverName = primary.server || primary.name || "Default";
+
+      const badgeClass = type === "hls" ? "badge-ready" : (type === "mp4" ? "badge-ready" : "badge-embed");
+      const typeLabel = type === "hls" ? "HLS (.m3u8)" : (type === "mp4" ? "Direct MP4" : "Embed Player");
+
+      window.providerScanResults = window.providerScanResults || {};
+      window.providerScanResults[p] = {
+        provider: p,
+        id,
+        ep,
+        audio,
+        type,
+        streamUrl: normalizePlayableUrl(streamUrl),
+        playableUrl: type === "embed" ? normalizePlayableUrl(streamUrl) : toBrowserPlayableUrl(streamUrl, primary.referer || ""),
+        subtitles: res.subtitles || [],
+        streams: res.streams,
+        downloads: res.downloads || [],
+        defaultLanguage: res.defaultLanguage || null,
+        availableLanguages: res.availableLanguages || [],
+        streamsByLanguage: res.streamsByLanguage || null,
+        serverName
+      };
+
+      row.innerHTML = `
+        <td><strong>${p}</strong></td>
+        <td><span class="status-badge ${badgeClass}">● Ready</span></td>
+        <td><strong>${typeLabel}</strong></td>
+        <td>${serverName} (${res.streams.length} stream${res.streams.length > 1 ? 's' : ''})</td>
+        <td>
+          <div class="action-links">
+            <button class="play-btn" onclick="playScannedProvider('${p}')">
+              ▶️ Play
+            </button>
+            <button class="dl-btn" onclick="openDownloadModal('${p}')">
+              ⬇️ Download
+            </button>
+            <button class="icon-link" onclick="copyScannedUrl('${p}')">
+              📋 Copy
+            </button>
+            <a class="icon-link" href="${res.watchPath}" target="_blank">
+              ↗️ JSON
+            </a>
+          </div>
+        </td>
+      `;
+      return true;
+    }
+
+    if (res.status === "needs_anilist") {
+      row.innerHTML = `
+        <td><strong>${p}</strong></td>
+        <td><span class="status-badge badge-warn">Needs AniList ID</span></td>
+        <td>—</td>
+        <td>—</td>
+        <td>—</td>
+      `;
+    } else if (res.status === "needs_id") {
+      row.innerHTML = `
+        <td><strong>${p}</strong></td>
+        <td><span class="status-badge badge-warn">⚠️ Needs TMDB/IMDb ID</span></td>
+        <td>—</td>
+        <td>—</td>
+        <td>—</td>
+      `;
+    } else if (res.status === "no_streams") {
+      row.innerHTML = `
+        <td><strong>${p}</strong></td>
+        <td><span class="status-badge badge-warn">⚠️ Episode found, no stream</span></td>
+        <td>—</td>
+        <td>—</td>
+        <td><a class="icon-link" href="${res.watchPath}" target="_blank">↗️ JSON</a></td>
+      `;
+    } else if (res.status === "no_episodes" || res.status === "not_found") {
+      row.innerHTML = `
+        <td><strong>${p}</strong></td>
+        <td><span class="status-badge badge-error">✕ No Catalog Match</span></td>
+        <td>—</td>
+        <td>—</td>
+        <td>—</td>
+      `;
+    } else {
+      row.innerHTML = `
+        <td><strong>${p}</strong></td>
+        <td><span class="status-badge badge-error">✕ ${escapeHtml(res.error || "Unavailable")}</span></td>
+        <td>—</td>
+        <td>—</td>
+        <td>—</td>
+      `;
+    }
+    return false;
+  }
+
+  async function scanNxshaOnly() {
+    const id = document.getElementById("anilistId").value.trim();
+    const tmdbId = (document.getElementById("tmdbId")?.value || "").trim();
+    const imdbId = (document.getElementById("imdbId")?.value || "").trim();
+    const season = (document.getElementById("seasonNum")?.value || "1").trim() || "1";
+    const ep = document.getElementById("epNum").value.trim() || 1;
+    const audio = document.getElementById("audioSelect").value;
+    const btn = document.getElementById("scanNxshaBtn");
+    const scanStatus = document.getElementById("scanStatus");
+    const tbody = document.getElementById("resultsBody");
+
+    if (!tmdbId && !imdbId) {
+      return alert("Please enter a TMDB ID or IMDb ID for Nxsha");
+    }
+
+    btn.disabled = true;
+    scanStatus.innerText = `Scanning Nxsha (${tmdbId ? `TMDB ${tmdbId}` : `IMDb ${imdbId}`} S${season}E${ep})...`;
+    tbody.innerHTML = `
+      <tr id="row-nxsha">
+        <td><strong>nxsha</strong></td>
+        <td><span class="status-badge badge-checking">⏳ Checking...</span></td>
+        <td>—</td>
+        <td>—</td>
+        <td>—</td>
+      </tr>
+    `;
+
+    const res = await testProviderEndpoint("nxsha", id, ep, audio, { tmdbId, imdbId, season });
+    const ready = renderProviderScanRow("nxsha", res, id || tmdbId || imdbId, ep, audio);
+
+    btn.disabled = false;
+    scanStatus.innerText = ready
+      ? `Nxsha scan complete: ${res.streams.length} stream(s) ready.`
+      : `Nxsha scan finished: ${res.error || res.status}.`;
+  }
+
   async function scanAllProviders() {
     const id = document.getElementById("anilistId").value.trim();
     const tmdbId = (document.getElementById("tmdbId")?.value || "").trim();
@@ -1261,14 +1407,19 @@
     const scanStatus = document.getElementById("scanStatus");
     const tbody = document.getElementById("resultsBody");
 
-    if (!id) return alert("Please enter an AniList ID");
+    if (!id && !tmdbId && !imdbId) {
+      return alert("Please enter an AniList ID, TMDB ID, or IMDb ID");
+    }
 
+    const tmdbOnly = !id && Boolean(tmdbId || imdbId);
     btn.disabled = true;
-    scanStatus.innerText = "Scanning 6 active providers...";
+    scanStatus.innerText = tmdbOnly
+      ? "TMDB/IMDb-only scan: skipping AniList providers and scanning Nxsha..."
+      : "Scanning 6 active providers...";
     tbody.innerHTML = PROVIDERS.map(p => `
       <tr id="row-${p}">
         <td><strong>${p}</strong></td>
-        <td><span class="status-badge badge-checking">⏳ Checking...</span></td>
+        <td><span class="status-badge ${tmdbOnly && p !== "nxsha" ? "badge-warn" : "badge-checking"}">${tmdbOnly && p !== "nxsha" ? "Needs AniList ID" : "⏳ Checking..."}</span></td>
         <td>—</td>
         <td>—</td>
         <td>—</td>
@@ -1276,104 +1427,19 @@
     `).join("");
 
     let successCount = 0;
+    const targets = tmdbOnly ? ["nxsha"] : PROVIDERS;
 
-    await Promise.all(PROVIDERS.map(async (p) => {
+    await Promise.all(targets.map(async (p) => {
       const res = await testProviderEndpoint(p, id, ep, audio, { tmdbId, imdbId, season });
-      const row = document.getElementById(`row-${p}`);
-      if (!row) return;
-
-      if (res.status === "ok") {
+      if (renderProviderScanRow(p, res, id || tmdbId || imdbId, ep, audio)) {
         successCount++;
-        const firstStream = res.streams[0];
-        const firstEmbed = res.embeds?.[0];
-        const hasHls = res.streams.some(s => s.type === "hls" || (s.url && s.url.includes(".m3u8")));
-        const hasMp4 = res.streams.some(s => s.type === "mp4");
-
-        const primary = firstStream || firstEmbed;
-        const type = primary.type || (hasHls ? "hls" : "embed");
-        const streamUrl = primary.url || primary.embed || "";
-        const serverName = primary.server || primary.name || "Default";
-
-        const badgeClass = type === "hls" ? "badge-ready" : (type === "mp4" ? "badge-ready" : "badge-embed");
-        const typeLabel = type === "hls" ? "HLS (.m3u8)" : (type === "mp4" ? "Direct MP4" : "Embed Player");
-
-        window.providerScanResults = window.providerScanResults || {};
-        window.providerScanResults[p] = {
-          provider: p,
-          id,
-          ep,
-          audio,
-          type,
-          streamUrl: normalizePlayableUrl(streamUrl),
-          playableUrl: type === "embed" ? normalizePlayableUrl(streamUrl) : toBrowserPlayableUrl(streamUrl, primary.referer || ""),
-          subtitles: res.subtitles || [],
-          streams: res.streams,
-          downloads: res.downloads || [],
-          defaultLanguage: res.defaultLanguage || null,
-          availableLanguages: res.availableLanguages || [],
-          streamsByLanguage: res.streamsByLanguage || null,
-          serverName
-        };
-
-        row.innerHTML = `
-          <td><strong>${p}</strong></td>
-          <td><span class="status-badge ${badgeClass}">● Ready</span></td>
-          <td><strong>${typeLabel}</strong></td>
-          <td>${serverName} (${res.streams.length} stream${res.streams.length > 1 ? 's' : ''})</td>
-          <td>
-            <div class="action-links">
-              <button class="play-btn" onclick="playScannedProvider('${p}')">
-                ▶️ Play
-              </button>
-              <button class="dl-btn" onclick="openDownloadModal('${p}')">
-                ⬇️ Download
-              </button>
-              <button class="icon-link" onclick="copyScannedUrl('${p}')">
-                📋 Copy
-              </button>
-              <a class="icon-link" href="${res.watchPath}" target="_blank">
-                ↗️ JSON
-              </a>
-            </div>
-          </td>
-        `;
-      } else if (res.status === "needs_id") {
-        row.innerHTML = `
-          <td><strong>${p}</strong></td>
-          <td><span class="status-badge badge-warn">⚠️ Needs TMDB/IMDb ID</span></td>
-          <td>—</td>
-          <td>—</td>
-          <td>—</td>
-        `;
-      } else if (res.status === "no_streams") {
-        row.innerHTML = `
-          <td><strong>${p}</strong></td>
-          <td><span class="status-badge badge-warn">⚠️ Episode found, no stream</span></td>
-          <td>—</td>
-          <td>—</td>
-          <td><a class="icon-link" href="${res.watchPath}" target="_blank">↗️ JSON</a></td>
-        `;
-      } else if (res.status === "no_episodes" || res.status === "not_found") {
-        row.innerHTML = `
-          <td><strong>${p}</strong></td>
-          <td><span class="status-badge badge-error">✕ No Catalog Match</span></td>
-          <td>—</td>
-          <td>—</td>
-          <td>—</td>
-        `;
-      } else {
-        row.innerHTML = `
-          <td><strong>${p}</strong></td>
-          <td><span class="status-badge badge-error">✕ ${res.error || "Unavailable"}</span></td>
-          <td>—</td>
-          <td>—</td>
-          <td>—</td>
-        `;
       }
     }));
 
     btn.disabled = false;
-    scanStatus.innerText = `Scan complete: ${successCount} provider(s) ready with stream output.`;
+    scanStatus.innerText = tmdbOnly
+      ? `TMDB/IMDb scan complete: ${successCount} provider(s) ready (Nxsha).`
+      : `Scan complete: ${successCount} provider(s) ready with stream output.`;
   }
 
   let downloadJobInProgress = false;
@@ -1468,12 +1534,16 @@
     const ep = document.getElementById("epNum").value.trim() || "1";
     const audio = document.getElementById("audioSelect").value || "sub";
     const quality = document.getElementById("dlQualitySelect")?.value || "720p";
-    if (!id) return alert("Please enter an AniList ID");
 
     const btn = document.getElementById("autoDownloadBtn");
     const idleHtml = `<span>⬇️ Download Episode MP4</span>`;
     const activeSrv = autoPlayState?.activeServer || 1;
     const serverParam = activeSrv === 3 ? "3" : activeSrv === 2 ? "2" : "1";
+    const tmdbVal = (autoPlayState?.tmdbId || document.getElementById("tmdbId")?.value || "").trim();
+    const imdbVal = (autoPlayState?.imdbId || document.getElementById("imdbId")?.value || "").trim();
+    if (!id && !(serverParam === "3" && (tmdbVal || imdbVal))) {
+      return alert("Please enter an AniList ID, TMDB ID, or IMDb ID");
+    }
     const activeProv = serverParam === "3"
       ? "nxsha"
       : serverParam === "2"
@@ -1484,14 +1554,12 @@
       : "";
 
     const dlUrl = new URL("/download", window.location.origin);
-    dlUrl.searchParams.set("anilistId", id);
+    dlUrl.searchParams.set("anilistId", id || tmdbVal || imdbVal);
     dlUrl.searchParams.set("episode", ep);
     dlUrl.searchParams.set("audio", audio);
     dlUrl.searchParams.set("server", serverParam);
     dlUrl.searchParams.set("quality", quality);
     if (serverParam === "3") {
-      const tmdbVal = (autoPlayState?.tmdbId || document.getElementById("tmdbId")?.value || "").trim();
-      const imdbVal = (autoPlayState?.imdbId || document.getElementById("imdbId")?.value || "").trim();
       const seasonVal = (autoPlayState?.season || document.getElementById("seasonNum")?.value || "1").trim() || "1";
       if (tmdbVal) dlUrl.searchParams.set("tmdbId", tmdbVal);
       if (imdbVal) dlUrl.searchParams.set("imdbId", imdbVal);
