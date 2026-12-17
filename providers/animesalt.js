@@ -1161,6 +1161,67 @@ async function handleStream(request, rawSlug, rawAudio) {
       return mediaResponse(null, upstream.status, { "Content-Type": headType });
     }
 
+    if (resourceParam && !upstreamUrl.toLowerCase().includes(".m3u8") && upstream.body && typeof upstream.body.getReader === "function") {
+      const reader = upstream.body.getReader();
+      const firstRead = await reader.read();
+      const firstBuf = firstRead.done || !firstRead.value ? Buffer.alloc(0) : Buffer.from(firstRead.value);
+      const firstText = firstBuf.subarray(0, 512).toString("utf8").replace(/^\uFEFF/, "").trimStart();
+
+      if (firstText.startsWith("#EXTM3U")) {
+        const chunks = [firstBuf];
+        while (true) {
+          const next = await reader.read();
+          if (next.done || !next.value) break;
+          chunks.push(Buffer.from(next.value));
+        }
+        const fullText = Buffer.concat(chunks).toString("utf8").replace(/^\uFEFF/, "").trimStart();
+        const rewritten = rewriteManifest(fullText, source, upstreamUrl, publicBase, slug, audio, selectedCode);
+        setBounded(manifestCache, manifestCacheKey, { body: rewritten, expiresAt: Date.now() + MANIFEST_CACHE_TTL });
+        return mediaResponse(rewritten, 200, { "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8" });
+      }
+
+      const upstreamType = upstream.headers.get("content-type");
+      const looksLikeTs = isTransportStream(firstBuf)
+        || firstBuf[0] === 0x47
+        || (isObfuscatedSegment && firstBuf.length > 0 && !firstText.startsWith("<") && !firstText.startsWith("{"));
+      const responseHeaders = {
+        "Content-Type": looksLikeTs
+          ? "video/mp2t"
+          : /\.aac(?:$|\?)/i.test(upstreamUrl)
+            ? "audio/aac"
+            : upstreamType ?? "application/octet-stream",
+        "Cache-Control": (looksLikeTs || isObfuscatedSegment || /\.(?:ts|m4s|aac)(?:$|\?)/i.test(upstreamUrl))
+          ? "public, max-age=86400, immutable"
+          : "private, max-age=60",
+      };
+      for (const name of ["content-range", "accept-ranges", "etag", "last-modified", "content-length"]) {
+        const value = upstream.headers.get(name);
+        if (value) responseHeaders[name] = value;
+      }
+
+      const bodyStream = new ReadableStream({
+        start(controller) {
+          if (firstBuf.length > 0) controller.enqueue(firstBuf);
+        },
+        async pull(controller) {
+          try {
+            const { value, done } = await reader.read();
+            if (done || !value) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(value);
+          } catch (err) {
+            controller.error(err);
+          }
+        },
+        cancel() {
+          return reader.cancel().catch(() => {});
+        },
+      });
+      return mediaResponse(bodyStream, upstream.status, responseHeaders);
+    }
+
     const raw = Buffer.from(await upstream.arrayBuffer());
     const text = raw.toString("utf8").replace(/^\uFEFF/, "").trimStart();
     if (text.startsWith("#EXTM3U")) {
@@ -1179,6 +1240,9 @@ async function handleStream(request, rawSlug, rawAudio) {
         : /\.aac(?:$|\?)/i.test(upstreamUrl)
           ? "audio/aac"
           : upstreamType ?? "application/octet-stream",
+      "Cache-Control": (looksLikeTs || isObfuscatedSegment || /\.(?:ts|m4s|aac)(?:$|\?)/i.test(upstreamUrl))
+        ? "public, max-age=86400, immutable"
+        : "private, max-age=60",
     };
     for (const name of ["content-range", "accept-ranges", "etag", "last-modified"]) {
       const value = upstream.headers.get(name);

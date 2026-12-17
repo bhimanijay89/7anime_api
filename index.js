@@ -11,18 +11,30 @@ import { getEpisodesResponse, getFilteredEpisodesResponse } from "./core/episode
 import { resolveProviders }         from "./core/episode-strategy.js";
 import { resolveEpisodeDownloads }  from "./services/download-resolver.js";
 import { handleHlsProxy }           from "./services/hls-proxy.js";
-import { handleAutoStreamRequest, resolveAutoStream } from "./services/stream-resolver.js";
-import { getAsync, setAsync, isFresh, mapTTL, WATCH_TTL, _CACHE_ENABLED } from "./core/smartcache.js";
+import { handleAutoStreamRequest, resolveAutoStream, getStreamCacheStatus } from "./services/stream-resolver.js";
+import {
+  getAsync,
+  setAsync,
+  isFresh,
+  mapTTL,
+  WATCH_TTL,
+  EPISODES_FRESH_TTL,
+  EPISODES_SWR_TTL,
+  swrGetOrSet,
+  _CACHE_ENABLED,
+} from "./core/smartcache.js";
 
 initHttpKeepAlive();
 
-function json(data, status = 200) {
+function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data, null, 2), {
     status,
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
+      "Access-Control-Expose-Headers": "X-Cache, X-Response-Time-Ms, ETag",
       "Cache-Control": status >= 400 ? "no-store, no-cache, must-revalidate" : "public, max-age=300",
+      ...extraHeaders,
     },
   });
 }
@@ -132,9 +144,23 @@ export default {
         const season = (url.searchParams.get("season") || "").trim();
         const ep = (url.searchParams.get("ep") || "").trim();
         const type = (url.searchParams.get("type") || "").trim();
-        const data = await getFilteredEpisodesResponse(anilistId, resolved, includeMap, { tmdbId, season, ep, type });
-        if (unknown.length) data._unknownProviders = unknown;
-        return json(data);
+        const forceFresh = ["1", "true", "yes"].includes(String(url.searchParams.get("fresh") || url.searchParams.get("refresh") || "").trim().toLowerCase());
+        const epCacheKey = `ep-filtered:${[...resolved].sort().join(",")}:${anilistId}:${includeMap}:${tmdbId}:${season}:${ep}:${type}`;
+        const { value: data, cacheStatus } = await swrGetOrSet(
+          epCacheKey,
+          () => getFilteredEpisodesResponse(anilistId, resolved, includeMap, { tmdbId, season, ep, type }),
+          {
+            freshMs: EPISODES_FRESH_TTL,
+            staleMs: EPISODES_SWR_TTL,
+            forceFresh,
+            shouldCache: (v) => Boolean(v && typeof v === "object"),
+          }
+        );
+        const payload = unknown.length ? { ...data, _unknownProviders: unknown } : data;
+        return json(payload, 200, {
+          "X-Cache": cacheStatus,
+          "Cache-Control": "public, max-age=1200, stale-while-revalidate=3600",
+        });
       } catch (e) {
         return json({ error: e.message }, 500);
       }
@@ -144,7 +170,21 @@ export default {
     if (m) {
       const anilistId = m[1];
       try {
-        return json(await getEpisodesResponse(anilistId, env));
+        const forceFresh = ["1", "true", "yes"].includes(String(url.searchParams.get("fresh") || url.searchParams.get("refresh") || "").trim().toLowerCase());
+        const { value: data, cacheStatus } = await swrGetOrSet(
+          `ep-all:${anilistId}`,
+          () => getEpisodesResponse(anilistId, env),
+          {
+            freshMs: EPISODES_FRESH_TTL,
+            staleMs: EPISODES_SWR_TTL,
+            forceFresh,
+            shouldCache: (v) => Boolean(v && typeof v === "object"),
+          }
+        );
+        return json(data, 200, {
+          "X-Cache": cacheStatus,
+          "Cache-Control": "public, max-age=1200, stale-while-revalidate=3600",
+        });
       } catch (e) {
         return json({ error: e.message }, 500);
       }
@@ -158,7 +198,10 @@ export default {
     if (m) {
       try {
         const result = await resolveAutoStream(request, { anilistId: m[1], category: m[2], episode: m[3] });
-        return json(result, 200);
+        return json(result, 200, {
+          "X-Cache": getStreamCacheStatus(result),
+          "Cache-Control": "public, max-age=300, stale-while-revalidate=1800",
+        });
       } catch (e) {
         return json({ ok: false, success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
       }
@@ -176,7 +219,10 @@ export default {
     if (/^\/api\/stream\/resolve\/?$/i.test(path)) {
       try {
         const result = await resolveAutoStream(request);
-        return json(result, 200);
+        return json(result, 200, {
+          "X-Cache": getStreamCacheStatus(result),
+          "Cache-Control": "public, max-age=300, stale-while-revalidate=1800",
+        });
       } catch (e) {
         return json({ ok: false, success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
       }

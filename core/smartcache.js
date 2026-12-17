@@ -243,3 +243,111 @@ export function mapTTL(status) {
 export const WATCH_TTL         = 3 * HOUR;
 export const SHOW_IDENTITY_TTL = 24 * HOUR;
 export const THIRTY_DAYS       = 30 * DAY;
+
+export const STREAM_FRESH_TTL   = 5 * MIN;
+export const STREAM_SWR_TTL     = 30 * MIN;
+export const EPISODES_FRESH_TTL = 20 * MIN;
+export const EPISODES_SWR_TTL   = 60 * MIN;
+export const MAPPING_TTL        = 7 * DAY;
+
+const DEFAULT_SWR_MAX_ENTRIES = 1200;
+const swrMem = new Map();
+const swrMissInflight = new Map();
+const swrRefreshInflight = new Map();
+
+function swrSetLru(key, value, freshMs, staleMs, maxEntries = DEFAULT_SWR_MAX_ENTRIES) {
+  const now = Date.now();
+  if (swrMem.has(key)) swrMem.delete(key);
+  while (swrMem.size >= maxEntries) {
+    const oldestKey = swrMem.keys().next().value;
+    if (oldestKey === undefined) break;
+    swrMem.delete(oldestKey);
+  }
+  swrMem.set(key, {
+    value,
+    createdAt: now,
+    freshUntil: now + Math.max(0, freshMs),
+    staleUntil: now + Math.max(0, freshMs) + Math.max(0, staleMs),
+  });
+}
+
+function swrGetLru(key) {
+  const entry = swrMem.get(key);
+  if (!entry) return null;
+  if (Date.now() >= entry.staleUntil) {
+    swrMem.delete(key);
+    return null;
+  }
+  swrMem.delete(key);
+  swrMem.set(key, entry);
+  return entry;
+}
+
+/**
+ * Two-tier in-memory LRU + Stale-While-Revalidate (SWR) cache with singleflight coalescing.
+ * Returns { value, cacheStatus: "HIT" | "STALE" | "MISS" | "COALESCE" }.
+ */
+export async function swrGetOrSet(key, fetcher, options = {}) {
+  const {
+    freshMs = STREAM_FRESH_TTL,
+    staleMs = STREAM_SWR_TTL,
+    maxEntries = DEFAULT_SWR_MAX_ENTRIES,
+    forceFresh = false,
+    shouldCache = (v) => v != null,
+  } = options;
+
+  const now = Date.now();
+  if (!forceFresh) {
+    const cached = swrGetLru(key);
+    if (cached) {
+      if (now < cached.freshUntil) {
+        return { value: cached.value, cacheStatus: "HIT" };
+      }
+      if (!swrRefreshInflight.has(key)) {
+        const refreshPromise = (async () => {
+          try {
+            const freshVal = await fetcher();
+            if (shouldCache(freshVal)) {
+              swrSetLru(key, freshVal, freshMs, staleMs, maxEntries);
+            }
+          } catch {
+            // Keep serving stale entry until staleUntil expires
+          } finally {
+            swrRefreshInflight.delete(key);
+          }
+        })();
+        swrRefreshInflight.set(key, refreshPromise);
+      }
+      return { value: cached.value, cacheStatus: "STALE" };
+    }
+  }
+
+  if (swrMissInflight.has(key)) {
+    const value = await swrMissInflight.get(key);
+    return { value, cacheStatus: "COALESCE" };
+  }
+
+  const missPromise = (async () => {
+    try {
+      const val = await fetcher();
+      if (shouldCache(val)) {
+        swrSetLru(key, val, freshMs, staleMs, maxEntries);
+      }
+      return val;
+    } finally {
+      swrMissInflight.delete(key);
+    }
+  })();
+  swrMissInflight.set(key, missPromise);
+
+  const value = await missPromise;
+  return { value, cacheStatus: "MISS" };
+}
+
+export function swrDelete(key) {
+  swrMem.delete(key);
+}
+
+export function swrStats() {
+  return { size: swrMem.size, inflightMiss: swrMissInflight.size, inflightRefresh: swrRefreshInflight.size };
+}

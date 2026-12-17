@@ -267,10 +267,87 @@ export async function handleHlsProxy(request) {
       return { isHead: true, status: upstream.status, headType };
     }
 
+    const passthroughHeaders = {};
+    for (const h of ["content-range", "accept-ranges", "etag", "last-modified", "content-length"]) {
+      const v = upstream.headers.get(h);
+      if (v) passthroughHeaders[h] = v;
+    }
+    const upstreamType = upstream.headers.get("content-type") ?? "";
+    const mayBeManifest = !fromPlaylist || /\.m3u8(?:$|\?)/i.test(target.pathname) || /mpegurl/i.test(upstreamType);
+
+    if (!mayBeManifest && upstream.body && typeof upstream.body.getReader === "function") {
+      const reader = upstream.body.getReader();
+      const firstRead = await reader.read();
+      if (firstRead.done || !firstRead.value) {
+        return {
+          isStream: true,
+          status: upstream.status,
+          stream: new ReadableStream({ start(c) { c.close(); } }),
+          firstBuf: Buffer.alloc(0),
+          firstText: "",
+          upstreamType,
+          isObfuscatedSegment,
+          passthroughHeaders,
+        };
+      }
+
+      const rawFirst = Buffer.from(firstRead.value);
+      const cleanFirst = stripFakePngPrefix(rawFirst);
+      const firstText = cleanFirst.subarray(0, 512).toString("utf8").replace(/^\uFEFF/, "").trimStart();
+
+      if (firstText.startsWith("#EXTM3U")) {
+        const chunks = [cleanFirst];
+        while (true) {
+          const next = await reader.read();
+          if (next.done || !next.value) break;
+          chunks.push(Buffer.from(next.value));
+        }
+        const fullText = Buffer.concat(chunks).toString("utf8").replace(/^\uFEFF/, "").trimStart();
+        const rewritten = rewritePlaylist(fullText, upstream.url || target.href, publicOrigin, referer, customUa);
+        return { isManifest: true, body: rewritten };
+      }
+
+      // If fake-PNG header was stripped, dropped bytes invalidate upstream content-length
+      if (cleanFirst.length !== rawFirst.length) {
+        delete passthroughHeaders["content-length"];
+      }
+
+      const bodyStream = new ReadableStream({
+        start(controller) {
+          if (cleanFirst.length > 0) controller.enqueue(cleanFirst);
+        },
+        async pull(controller) {
+          try {
+            const { value, done } = await reader.read();
+            if (done || !value) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(value);
+          } catch (err) {
+            controller.error(err);
+          }
+        },
+        cancel() {
+          return reader.cancel().catch(() => {});
+        },
+      });
+
+      return {
+        isStream: true,
+        status: upstream.status,
+        stream: bodyStream,
+        firstBuf: cleanFirst,
+        firstText,
+        upstreamType,
+        isObfuscatedSegment,
+        passthroughHeaders,
+      };
+    }
+
     const rawBuf = Buffer.from(await upstream.arrayBuffer());
     const buf = stripFakePngPrefix(rawBuf);
     const text = buf.toString("utf8").replace(/^\uFEFF/, "").trimStart();
-    const upstreamType = upstream.headers.get("content-type") ?? "";
     const looksLikeM3u8 = text.startsWith("#EXTM3U");
 
     if (looksLikeM3u8) {
@@ -281,11 +358,6 @@ export async function handleHlsProxy(request) {
       return { isManifest: true, body: rewritten };
     }
 
-    const passthroughHeaders = {};
-    for (const h of ["content-range", "accept-ranges", "etag", "last-modified"]) {
-      const v = upstream.headers.get(h);
-      if (v) passthroughHeaders[h] = v;
-    }
     return {
       isManifest: false,
       status: upstream.status,
@@ -322,6 +394,35 @@ export async function handleHlsProxy(request) {
       });
     }
 
+    if (result.isStream) {
+      const { stream, firstBuf, firstText, upstreamType, isObfuscatedSegment, passthroughHeaders } = result;
+      const looksLikeTs = isTransportStream(firstBuf)
+        || firstBuf[0] === 0x47
+        || (isObfuscatedSegment && firstBuf.length > 0 && !firstText.startsWith("<") && !firstText.startsWith("{"));
+      const contentType = looksLikeTs
+        ? "video/mp2t"
+        : /\.m4s(?:$|\?)/i.test(target.pathname) || isIsoBmffSegment(firstBuf)
+          ? "video/iso.segment"
+          : /\.mp4(?:$|\?)/i.test(target.pathname)
+            ? "video/mp4"
+            : /\.aac(?:$|\?)/i.test(target.pathname)
+              ? "audio/aac"
+              : /\.vtt(?:$|\?)/i.test(target.pathname)
+                ? "text/vtt; charset=utf-8"
+                : upstreamType || "application/octet-stream";
+
+      const isImmutableSegment = looksLikeTs
+        || isObfuscatedSegment
+        || /\.(?:ts|m4s|mp4|aac|key)(?:$|\?)/i.test(target.pathname);
+
+      const outHeaders = corsHeaders({
+        "Content-Type": contentType,
+        "Cache-Control": isImmutableSegment ? "public, max-age=86400, immutable" : "private, max-age=60",
+        ...passthroughHeaders,
+      });
+      return new Response(stream, { status: result.status, headers: outHeaders });
+    }
+
     const { buf, text, upstreamType, isObfuscatedSegment, passthroughHeaders } = result;
     const looksLikeTs = isTransportStream(buf)
       || buf[0] === 0x47
@@ -338,9 +439,13 @@ export async function handleHlsProxy(request) {
               ? "text/vtt; charset=utf-8"
               : upstreamType || "application/octet-stream";
 
+    const isImmutableSegment = looksLikeTs
+      || isObfuscatedSegment
+      || /\.(?:ts|m4s|mp4|aac|key)(?:$|\?)/i.test(target.pathname);
+
     const outHeaders = corsHeaders({
       "Content-Type": contentType,
-      "Cache-Control": "private, max-age=60",
+      "Cache-Control": isImmutableSegment ? "public, max-age=86400, immutable" : "private, max-age=60",
       ...passthroughHeaders,
     });
 

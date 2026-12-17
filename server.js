@@ -1,10 +1,26 @@
 import "dotenv/config";
 import http from "node:http";
+import { createHash } from "node:crypto";
 import { readFileSync, existsSync, unlinkSync } from "node:fs";
+import { performance } from "node:perf_hooks";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import path, { dirname, join } from "node:path";
+import { promisify } from "node:util";
+import { brotliCompress, gzip, constants as zlibConstants } from "node:zlib";
 import worker from "./index.js";
 import { initHttpKeepAlive, getPublicBaseUrl } from "./core/http.js";
+
+const brotliAsync = promisify(brotliCompress);
+const gzipAsync = promisify(gzip);
+
+const COMPRESSIBLE_RE = /(?:application\/json|application\/vnd\.apple\.mpegurl|application\/x-mpegurl|text\/|image\/svg\+xml)/i;
+
+function computeWeakEtag(buf) {
+  const hash = createHash("sha1").update(buf).digest("base64url").slice(0, 16);
+  return `W/"${buf.length.toString(16)}-${hash}"`;
+}
 import {
   formatDownloadFilename,
   generateEpisodeMp4,
@@ -296,6 +312,7 @@ const server = http.createServer(async (req, res) => {
     return serveStatic(res, staticEntry);
   }
 
+  const tStart = performance.now();
   try {
     const request  = await nodeToRequest(req);
     const response = await worker.fetch(request, { API_VERSION });
@@ -303,8 +320,82 @@ const server = http.createServer(async (req, res) => {
     res.statusCode = response.status;
     for (const [k, v] of response.headers) res.setHeader(k, v);
 
-    const buf = await response.arrayBuffer();
-    res.end(Buffer.from(buf));
+    const elapsedMs = () => (performance.now() - tStart).toFixed(2);
+    const exposeExisting = res.getHeader("Access-Control-Expose-Headers");
+    if (exposeExisting) {
+      const val = String(exposeExisting);
+      if (!/X-Response-Time-Ms/i.test(val)) {
+        res.setHeader("Access-Control-Expose-Headers", `${val}, X-Response-Time-Ms, ETag, X-Cache`);
+      }
+    } else {
+      res.setHeader("Access-Control-Expose-Headers", "X-Response-Time-Ms, ETag, X-Cache");
+    }
+
+    if (req.method === "HEAD" || response.status === 204 || response.status === 304 || !response.body) {
+      res.setHeader("X-Response-Time-Ms", elapsedMs());
+      res.end();
+      return;
+    }
+
+    const contentType = String(response.headers.get("content-type") || "");
+    const reqUrlStr = String(req.url || "");
+    const alreadyEncoded = response.headers.has("content-encoding");
+    const isCompressible = !alreadyEncoded
+      && response.status >= 200
+      && response.status < 300
+      && !/\/download/i.test(reqUrlStr)
+      && COMPRESSIBLE_RE.test(contentType);
+
+    if (isCompressible) {
+      let outBuf = Buffer.from(await response.arrayBuffer());
+
+      // ETag + 304 Not Modified on GET JSON/text payloads
+      if (req.method === "GET" && outBuf.length > 0 && !response.headers.has("etag")) {
+        const etag = computeWeakEtag(outBuf);
+        res.setHeader("ETag", etag);
+        const ifNoneMatch = String(req.headers["if-none-match"] || "").trim();
+        if (ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch.split(",").map((s) => s.trim()).includes(etag))) {
+          res.statusCode = 304;
+          res.removeHeader("content-length");
+          res.setHeader("X-Response-Time-Ms", elapsedMs());
+          res.end();
+          return;
+        }
+      }
+
+      const acceptEncoding = String(req.headers["accept-encoding"] || "").toLowerCase();
+      if (outBuf.length >= 256) {
+        if (/\bbr\b/.test(acceptEncoding)) {
+          outBuf = await brotliAsync(outBuf, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } });
+          res.setHeader("Content-Encoding", "br");
+          res.setHeader("Vary", "Accept-Encoding");
+        } else if (/\bgzip\b/.test(acceptEncoding)) {
+          outBuf = await gzipAsync(outBuf, { level: 6 });
+          res.setHeader("Content-Encoding", "gzip");
+          res.setHeader("Vary", "Accept-Encoding");
+        }
+      }
+
+      res.setHeader("Content-Length", String(outBuf.length));
+      res.setHeader("X-Response-Time-Ms", elapsedMs());
+      res.end(outBuf);
+      return;
+    }
+
+    // Zero-copy streaming for binary media (.ts, .m4s, .mp4, .aac) and non-compressible bodies
+    res.setHeader("X-Response-Time-Ms", elapsedMs());
+    try {
+      await pipeline(Readable.fromWeb(response.body), res);
+    } catch (streamErr) {
+      if (streamErr?.code !== "ERR_STREAM_PREMATURE_CLOSE" && !res.destroyed) {
+        if (!res.headersSent) {
+          res.statusCode = 502;
+          res.end(JSON.stringify({ error: streamErr?.message || "Stream failed" }));
+        } else {
+          res.destroy();
+        }
+      }
+    }
   } catch (err) {
     console.error("Unhandled error:", err);
     res.statusCode = 500;

@@ -1,6 +1,13 @@
 import { getMedia } from "../core/anilist.js";
-import { dedupeInflight, fetchWithTimeout, getPublicBaseUrl, withTimeout } from "../core/http.js";
-import { getAsync, isFresh, setAsync } from "../core/smartcache.js";
+import { dedupeInflight, fetchFast, fetchWithTimeout, getPublicBaseUrl, withTimeout } from "../core/http.js";
+import {
+  getAsync,
+  isFresh,
+  setAsync,
+  STREAM_FRESH_TTL,
+  STREAM_SWR_TTL,
+  swrGetOrSet,
+} from "../core/smartcache.js";
 import {
   buildFilteredEpisodesWithCache,
   SERVER1_PROVIDERS,
@@ -16,11 +23,32 @@ import animesaltHandler, { getEpisodes as getAnimesaltEpisodes } from "../provid
 import nxshaHandler from "../providers/nxsha.js";
 
 const WINNER_TTL = 4 * 24 * 60 * 60 * 1000; // 345,600s (4 days)
-const STEP_TIMEOUT_MS = 22_000;
+const STEP_TIMEOUT_MS = 14_000;
+const HEDGE_DELAY_MS = 650;
 const SERVER2_TIMEOUT_MS = 25_000;
 const SERVER3_TIMEOUT_MS = 25_000;
 const winnerMemCache = new Map();
 const resolveInflight = new Map();
+
+const CACHE_STATUS_SYM = Symbol("cacheStatus");
+const UTF8_DECODER = new TextDecoder();
+
+export function getStreamCacheStatus(result) {
+  return result?.[CACHE_STATUS_SYM] || "MISS";
+}
+
+function attachStreamCacheStatus(obj, status) {
+  if (obj && typeof obj === "object") {
+    const out = { ...obj };
+    Object.defineProperty(out, CACHE_STATUS_SYM, {
+      value: status,
+      enumerable: false,
+      configurable: true,
+    });
+    return out;
+  }
+  return obj;
+}
 
 const HANDLERS = {
   anipm: anipmHandler,
@@ -58,40 +86,64 @@ function normalizeStreamList(streams, origin, { provider = "", serverNum = 1, au
   });
 }
 
-async function verifyServer1Playable(stream, provider) {
+async function readManifestHead(res, maxBytes = 512) {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    return (await res.text()).slice(0, maxBytes).replace(/^\uFEFF/, "").trimStart();
+  }
+  const reader = res.body.getReader();
+  try {
+    let text = "";
+    let total = 0;
+    while (total < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done || !value) break;
+      total += value.byteLength;
+      text += UTF8_DECODER.decode(value, { stream: true });
+      if (text.replace(/^\uFEFF/, "").trimStart().length >= 16) break;
+    }
+    return text.replace(/^\uFEFF/, "").trimStart();
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}
+
+async function verifyServer1Playable(stream, provider, signal) {
   if (!stream?.isM3U8) return true;
+  if (signal?.aborted) return false;
   const target = stream.proxiedUrl || stream.url || "";
   if (!target) return false;
   try {
     if (/\/stream\/pahenime/i.test(target)) {
       const res = await withTimeout(
-        () => pahenimeHandler.fetch(new Request(target, { method: "GET" })),
+        () => pahenimeHandler.fetch(new Request(target, { method: "GET", signal })),
         4500,
         "pahenime manifest verify"
       );
       if (!res.ok) return false;
-      const txt = (await res.text()).replace(/^\uFEFF/, "").trimStart();
+      const txt = await readManifestHead(res);
       return txt.startsWith("#EXTM3U");
     }
     if (/\/proxy\/hls/i.test(target) || provider === "anipm") {
       const proxyTarget = /\/proxy\/hls/i.test(target) ? target : buildHlsProxyUrl("http://localhost", target, stream.referer || "");
       const res = await withTimeout(
-        () => handleHlsProxy(new Request(proxyTarget, { method: "GET" })),
+        () => handleHlsProxy(new Request(proxyTarget, { method: "GET", signal })),
         5000,
         `${provider} manifest verify`
       );
       if (!res.ok) return false;
-      const txt = (await res.text()).replace(/^\uFEFF/, "").trimStart();
+      const txt = await readManifestHead(res);
       return txt.startsWith("#EXTM3U");
     }
-    const res = await fetchWithTimeout(stream.url || target, {
+    const res = await fetchFast(stream.url || target, {
+      signal,
       headers: {
         Accept: "application/vnd.apple.mpegurl,*/*",
+        Range: "bytes=0-511",
         ...(stream.referer ? { Referer: stream.referer } : {}),
       },
     }, 3500);
     if (!res.ok) return false;
-    const txt = (await res.text()).replace(/^\uFEFF/, "").trimStart();
+    const txt = await readManifestHead(res);
     return txt.startsWith("#EXTM3U");
   } catch {
     return false;
@@ -185,7 +237,7 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
   }
 
   const watchRes = await withTimeout(
-    () => handler.fetch(new Request(watchUrl.toString(), { method: "GET", headers: extraOpts.headers })),
+    () => handler.fetch(new Request(watchUrl.toString(), { method: "GET", headers: extraOpts.headers, signal: extraOpts.signal })),
     stepTimeoutMs,
     `${provider} watch`
   );
@@ -204,7 +256,10 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
   if (serverNum === 1) {
     let verified = null;
     for (const candidate of playable.slice(0, 3)) {
-      if (await verifyServer1Playable(candidate, provider)) {
+      if (extraOpts.signal?.aborted) {
+        throw new Error(`${provider} aborted`);
+      }
+      if (await verifyServer1Playable(candidate, provider, extraOpts.signal)) {
         verified = candidate;
         break;
       }
@@ -293,6 +348,8 @@ export async function resolveAutoStream(request, params = {}) {
     throw Object.assign(new Error(`Invalid server '${rawServer}'. Must be 1, 2, or 3`), { status: 400 });
   }
 
+  const forceFresh = ["1", "true", "yes"].includes(String(url.searchParams.get("fresh") || url.searchParams.get("refresh") || "").trim().toLowerCase());
+
   // Server 3 (Nxsha) uses tmdbId or imdbId directly — zero AniList lookup overhead
   if (serverNum === 3) {
     const validTmdb = /^\d+$/.test(tmdbId) && Number(tmdbId) > 0 ? tmdbId : "";
@@ -301,54 +358,64 @@ export async function resolveAutoStream(request, params = {}) {
       throw Object.assign(new Error("Nxsha (server=3) requires tmdbId or imdbId"), { status: 400 });
     }
     const directTargetId = validTmdb || validImdb;
-    const dedupeKey = `auto:s3:${origin}:${directTargetId}:${validImdb}:${mediaType}:${season}:${epNum}:${qEp}:${category}:${lang}`;
+    const cacheKey = `auto:s3:${origin}:${directTargetId}:${validImdb}:${mediaType}:${season}:${epNum}:${qEp}:${category}:${lang}`;
 
-    return dedupeInflight(resolveInflight, dedupeKey, async () => {
-      const resolved = await withTimeout(
-        () => trySingleProvider(SERVER3_PROVIDER, directTargetId, epNum, category, origin, null, lang || "hin", SERVER3_TIMEOUT_MS, {
-          tmdbId: validTmdb,
-          imdbId: validImdb,
-          season,
-          type: mediaType,
-          ep: qEp,
-          headers: request.headers,
-        }),
-        SERVER3_TIMEOUT_MS,
-        "Server 3 (nxsha)"
-      ).catch((err) => {
-        throw Object.assign(new Error(`Server 3 (Nxsha) failed: ${err.message}`), { status: err.status ?? 404 });
-      });
+    const { value, cacheStatus } = await swrGetOrSet(
+      cacheKey,
+      async () => {
+        const resolved = await withTimeout(
+          () => trySingleProvider(SERVER3_PROVIDER, directTargetId, epNum, category, origin, null, lang || "hin", SERVER3_TIMEOUT_MS, {
+            tmdbId: validTmdb,
+            imdbId: validImdb,
+            season,
+            type: mediaType,
+            ep: qEp,
+            headers: request.headers,
+          }),
+          SERVER3_TIMEOUT_MS,
+          "Server 3 (nxsha)"
+        ).catch((err) => {
+          throw Object.assign(new Error(`Server 3 (Nxsha) failed: ${err.message}`), { status: err.status ?? 404 });
+        });
 
-      const server3 = {
-        label: "Server 3 (Nxsha Multi-Lang)",
-        ...resolved,
-        fallbackProviders: [],
-      };
+        const server3 = {
+          label: "Server 3 (Nxsha Multi-Lang)",
+          ...resolved,
+          fallbackProviders: [],
+        };
 
-      return {
-        ok: true,
-        success: true,
-        server: 3,
-        source: "nxsha",
-        provider: "nxsha",
-        audio: category,
-        ...(validTmdb ? { tmdbId: Number(validTmdb) } : {}),
-        ...(validImdb ? { imdbId: validImdb } : {}),
-        episode: server3.tmdb?.episode ?? epNum,
-        category,
-        ...(server3.tmdb ? { tmdb: server3.tmdb } : {}),
-        url: server3.stream.url,
-        isM3U8: server3.stream.isM3U8,
-        defaultLanguage: server3.defaultLanguage || lang || "hin",
-        defaultLanguageInfo: server3.defaultLanguageInfo || null,
-        availableLanguages: server3.availableLanguages || [],
-        streamsByLanguage: server3.streamsByLanguage || {},
-        streams: server3.streams,
-        server1: null,
-        server2: null,
-        server3,
-      };
-    });
+        return {
+          ok: true,
+          success: true,
+          server: 3,
+          source: "nxsha",
+          provider: "nxsha",
+          audio: category,
+          ...(validTmdb ? { tmdbId: Number(validTmdb) } : {}),
+          ...(validImdb ? { imdbId: validImdb } : {}),
+          episode: server3.tmdb?.episode ?? epNum,
+          category,
+          ...(server3.tmdb ? { tmdb: server3.tmdb } : {}),
+          url: server3.stream.url,
+          isM3U8: server3.stream.isM3U8,
+          defaultLanguage: server3.defaultLanguage || lang || "hin",
+          defaultLanguageInfo: server3.defaultLanguageInfo || null,
+          availableLanguages: server3.availableLanguages || [],
+          streamsByLanguage: server3.streamsByLanguage || {},
+          streams: server3.streams,
+          server1: null,
+          server2: null,
+          server3,
+        };
+      },
+      {
+        freshMs: STREAM_FRESH_TTL,
+        staleMs: STREAM_SWR_TTL,
+        forceFresh,
+        shouldCache: (v) => Boolean(v?.success && v?.url),
+      }
+    );
+    return attachStreamCacheStatus(value, cacheStatus);
   }
 
   const anilistId = Number(rawAnilistId);
@@ -356,109 +423,158 @@ export async function resolveAutoStream(request, params = {}) {
     throw Object.assign(new Error("Invalid or missing anilistId"), { status: 400 });
   }
 
-  const dedupeKey = `auto:s${serverNum}:${origin}:${anilistId}:${category}:${epNum}:${preferred}:${lang}:${[...excludeSet].sort().join(",")}`;
+  const cacheKey = `auto:s${serverNum}:${origin}:${anilistId}:${category}:${epNum}:${preferred}:${lang}:${[...excludeSet].sort().join(",")}`;
 
-  const media = await getMedia(anilistId).catch(() => null);
-  const animeTitle = media?.title?.english || media?.title?.romaji || null;
+  const { value, cacheStatus } = await swrGetOrSet(
+    cacheKey,
+    async () => {
+      const media = await getMedia(anilistId).catch(() => null);
+      const animeTitle = media?.title?.english || media?.title?.romaji || null;
 
-  return dedupeInflight(resolveInflight, dedupeKey, async () => {
-    if (serverNum === 1) {
-      const cachedWinner = await getWinningProvider(anilistId, category);
-      const ordered = [];
-      for (const candidate of [preferred, cachedWinner, ...SERVER1_PROVIDERS]) {
-        if (!candidate || !SERVER1_PROVIDERS.includes(candidate)) continue;
-        if (excludeSet.has(candidate) || ordered.includes(candidate)) continue;
-        ordered.push(candidate);
-      }
-
-      const tried = [];
-      let server1 = null;
-      for (let i = 0; i < ordered.length; i++) {
-        const provider = ordered[i];
-        try {
-          const resolved = await trySingleProvider(provider, anilistId, epNum, category, origin, media, "", STEP_TIMEOUT_MS, { headers: request.headers });
-          if (provider !== cachedWinner) {
-            await setWinningProvider(anilistId, category, provider);
-          }
-          server1 = {
-            ...resolved,
-            cachedWinner: Boolean(cachedWinner && provider === cachedWinner && i === 0),
-            fallbackProviders: ordered.slice(i + 1),
-          };
-          break;
-        } catch (err) {
-          tried.push({ provider, error: err.message });
+      if (serverNum === 1) {
+        const cachedWinner = await getWinningProvider(anilistId, category);
+        const ordered = [];
+        for (const candidate of [preferred, cachedWinner, ...SERVER1_PROVIDERS]) {
+          if (!candidate || !SERVER1_PROVIDERS.includes(candidate)) continue;
+          if (excludeSet.has(candidate) || ordered.includes(candidate)) continue;
+          ordered.push(candidate);
         }
+
+        const tried = [];
+        const controllers = ordered.map(() => new AbortController());
+        const launchAttempt = (idx) => {
+          const provider = ordered[idx];
+          return trySingleProvider(provider, anilistId, epNum, category, origin, media, "", STEP_TIMEOUT_MS, {
+            headers: request.headers,
+            signal: controllers[idx].signal,
+          }).then(
+            (resolved) => ({ idx, provider, resolved }),
+            (err) => {
+              tried.push({ provider, error: err?.message || String(err) });
+              throw err;
+            }
+          );
+        };
+
+        let winner = null;
+        if (ordered.length > 0) {
+          const p0 = launchAttempt(0);
+          if (ordered.length === 1) {
+            winner = await p0.catch(() => null);
+          } else {
+            let timerId = null;
+            const earlyResult = await Promise.race([
+              p0.then(
+                (res) => ({ status: "fulfilled", res }),
+                (err) => ({ status: "rejected", err })
+              ),
+              new Promise((resolve) => {
+                timerId = setTimeout(() => resolve({ status: "timeout" }), HEDGE_DELAY_MS);
+              }),
+            ]);
+            if (timerId) clearTimeout(timerId);
+
+            if (earlyResult.status === "fulfilled") {
+              winner = earlyResult.res;
+            } else {
+              // Start remaining Server 1 providers concurrently (hedged race)
+              const racers = ordered.slice(1).map((_, offset) => launchAttempt(offset + 1));
+              const pool = earlyResult.status === "timeout" ? [p0, ...racers] : racers;
+              winner = await Promise.any(pool).catch(() => null);
+            }
+          }
+        }
+
+        controllers.forEach((ctrl, idx) => {
+          if (!winner || idx !== winner.idx) ctrl.abort();
+        });
+
+        if (!winner) {
+          throw Object.assign(
+            new Error(`Server 1 found no playable stream for AniList ${anilistId} Ep ${epNum} (${category})`),
+            { status: 404, details: tried }
+          );
+        }
+
+        if (winner.provider !== cachedWinner) {
+          setWinningProvider(anilistId, category, winner.provider).catch(() => {});
+        }
+
+        const server1 = {
+          ...winner.resolved,
+          cachedWinner: Boolean(cachedWinner && winner.provider === cachedWinner && winner.idx === 0),
+          fallbackProviders: ordered.filter((_, idx) => idx !== winner.idx),
+        };
+
+        return {
+          success: true,
+          server: 1,
+          source: "7anime-server1",
+          provider: server1.provider,
+          audio: category,
+          anilistId,
+          episode: epNum,
+          category,
+          title: animeTitle,
+          url: server1.stream.url,
+          isM3U8: server1.stream.isM3U8,
+          availableLanguages: [],
+          streamsByLanguage: {},
+          streams: server1.streams,
+          server1,
+          server2: null,
+          server3: null,
+          ...(tried.length ? { failedAttempts: tried } : {}),
+        };
       }
 
-      if (!server1) {
-        throw Object.assign(
-          new Error(`Server 1 found no playable stream for AniList ${anilistId} Ep ${epNum} (${category})`),
-          { status: 404, details: tried }
-        );
-      }
+      // server === 2: AnimeSalt ONLY (Hindi default / multi-lang via AniList ID)
+      const resolved = await withTimeout(
+        () => trySingleProvider(SERVER2_PROVIDER, anilistId, epNum, category, origin, media, lang || "hin", SERVER2_TIMEOUT_MS, {
+          headers: request.headers,
+        }),
+        SERVER2_TIMEOUT_MS,
+        "Server 2 (animesalt)"
+      ).catch((err) => {
+        throw Object.assign(new Error(`Server 2 (AnimeSalt) failed: ${err.message}`), { status: err.status ?? 404 });
+      });
+
+      const server2 = {
+        label: "Server 2 (AnimeSalt Multi-Lang)",
+        ...resolved,
+        fallbackProviders: [],
+      };
 
       return {
         success: true,
-        server: 1,
-        source: "7anime-server1",
-        provider: server1.provider,
+        server: 2,
+        source: "animesalt",
+        provider: "animesalt",
         audio: category,
         anilistId,
         episode: epNum,
         category,
         title: animeTitle,
-        url: server1.stream.url,
-        isM3U8: server1.stream.isM3U8,
-        availableLanguages: [],
-        streamsByLanguage: {},
-        streams: server1.streams,
-        server1,
-        server2: null,
+        url: server2.stream.url,
+        isM3U8: server2.stream.isM3U8,
+        defaultLanguage: server2.defaultLanguage || lang || "hin",
+        defaultLanguageInfo: server2.defaultLanguageInfo || null,
+        availableLanguages: server2.availableLanguages || [],
+        streamsByLanguage: server2.streamsByLanguage || {},
+        streams: server2.streams,
+        server1: null,
+        server2,
         server3: null,
-        ...(tried.length ? { failedAttempts: tried } : {}),
       };
+    },
+    {
+      freshMs: STREAM_FRESH_TTL,
+      staleMs: STREAM_SWR_TTL,
+      forceFresh,
+      shouldCache: (v) => Boolean(v?.success && v?.url),
     }
-
-    // server === 2: AnimeSalt ONLY (Hindi default / multi-lang via AniList ID)
-    const resolved = await withTimeout(
-      () => trySingleProvider(SERVER2_PROVIDER, anilistId, epNum, category, origin, media, lang || "hin", SERVER2_TIMEOUT_MS, {
-        headers: request.headers,
-      }),
-      SERVER2_TIMEOUT_MS,
-      "Server 2 (animesalt)"
-    ).catch((err) => {
-      throw Object.assign(new Error(`Server 2 (AnimeSalt) failed: ${err.message}`), { status: err.status ?? 404 });
-    });
-
-    const server2 = {
-      label: "Server 2 (AnimeSalt Multi-Lang)",
-      ...resolved,
-      fallbackProviders: [],
-    };
-
-    return {
-      success: true,
-      server: 2,
-      source: "animesalt",
-      provider: "animesalt",
-      audio: category,
-      anilistId,
-      episode: epNum,
-      category,
-      title: animeTitle,
-      url: server2.stream.url,
-      isM3U8: server2.stream.isM3U8,
-      defaultLanguage: server2.defaultLanguage || lang || "hin",
-      defaultLanguageInfo: server2.defaultLanguageInfo || null,
-      availableLanguages: server2.availableLanguages || [],
-      streamsByLanguage: server2.streamsByLanguage || {},
-      streams: server2.streams,
-      server1: null,
-      server2,
-      server3: null,
-    };
-  });
+  );
+  return attachStreamCacheStatus(value, cacheStatus);
 }
 
 /**
