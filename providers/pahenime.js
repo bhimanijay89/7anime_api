@@ -12,7 +12,7 @@ import { dedupeInflight, getPublicBaseUrl, withTimeout } from "../core/http.js";
 import { wreqFetch } from "../core/wreq.js";
 
 const SITE = "https://pahenime.com";
-const PAHENIME_CATALOG_TIMEOUT_MS = 4500;
+const PAHENIME_CATALOG_TIMEOUT_MS = 9000;
 const sourceCache = new Map();
 const sourceInflight = new Map();
 const seriesMemCache = new Map();

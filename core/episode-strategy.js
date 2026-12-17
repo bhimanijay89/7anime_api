@@ -14,9 +14,9 @@ const inflight  = new Map();
 const bgRunning = new Set();
 const PROVIDER_TIMEOUT_MS = 18_000;
 const PROVIDER_TIMEOUTS = {
-  pahenime: 4_500,
-  anikoto: 4_500,
-  anihq: 4_500,
+  pahenime: 9_000,
+  anikoto: 9_000,
+  anihq: 9_000,
   anipm: 20_000,
   animesalt: 25_000,
   nxsha: 20_000,

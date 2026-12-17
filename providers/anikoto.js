@@ -3,7 +3,7 @@ import { fetchWithTimeout, withTimeout } from "../core/http.js";
 import { extractMegaPlayDetails } from "../extractors/megaplay.js";
 import { buildTitleSearchQueries, buildTitles, decodeEntities, titleIdentityScore, titleMarkersConflict } from "../core/new-provider-utils.js";
 
-const ANIKOTO_CATALOG_TIMEOUT_MS = 4500;
+const ANIKOTO_CATALOG_TIMEOUT_MS = 9000;
 
 // AniKoto rotates domains (anikoto.cz -> anikototv.to -> anikototv.bz ...).
 // The old hosts keep serving as redirects, so resolve the live origin once and

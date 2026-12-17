@@ -24,7 +24,7 @@ export const ANIMESALT_STATIC_TTL = 4 * 24 * 60 * 60 * 1000;
 const SOURCE_TTL = 60_000;
 const PAGE_TTL = 30_000;
 const SEARCH_TTL = 120_000;
-const FAST_HTTP_TIMEOUT_MS = 4500;
+const FAST_HTTP_TIMEOUT_MS = 9000;
 
 const searchCache = new Map();
 const searchInflight = new Map();
@@ -874,9 +874,11 @@ async function resolveRavokSource(slug, preloadedPage = null) {
   return dedupeInflight(sourceInflight, slug, async () => {
     const page = preloadedPage ?? await episodePage(slug);
     const frames = parseServerFrames(page.html);
+    const ravokFrames = frames.filter((item) => /ravok/i.test(new URL(item.url).hostname));
     const candidateFrames = [
-      ...frames.filter((item) => /ravok/i.test(new URL(item.url).hostname)),
+      ...ravokFrames,
       ...frames.filter((item) => !/ravok/i.test(new URL(item.url).hostname) && !/player\.php/i.test(item.url)),
+      ...ravokFrames.slice(0, 1),
     ];
     if (!candidateFrames.length) throw new Error("AnimeSalt episode has no playable HLS server");
 
@@ -1496,7 +1498,8 @@ async function handleWatch(request, anilistId, audio, slugOrNumber) {
     streams.push({
       url: streamUrl(publicBase, slug, audio, norm.code),
       type: "hls",
-      server: ravok?.serverName || "Ravok",
+      isM3U8: true,
+      server: ravok?.serverName || "MyStream",
       referer: `${publicBase}/`,
       priority: 5,
       isActive: isCurrentActive,
@@ -1510,10 +1513,14 @@ async function handleWatch(request, anilistId, audio, slugOrNumber) {
   if (streams.length === 0) {
     const mirrorStreams = await tryExtractSecondaryMirrors(frames, page.url, audio, defaultLanguage);
     for (const ms of mirrorStreams) {
+      if (ms.type === "embed") continue;
+      const isHls = ms.type === "hls" || /\.m3u8(?:$|\?)/i.test(ms.url || "");
+      if (!isHls) continue;
       const isFirst = streams.length === 0;
       streams.push({
         url: ms.url,
-        type: ms.type || "hls",
+        type: "hls",
+        isM3U8: true,
         server: ms.server,
         referer: ms.referer,
         subtitles: ms.subtitles ?? [],
@@ -1525,15 +1532,16 @@ async function handleWatch(request, anilistId, audio, slugOrNumber) {
     }
   }
 
+  // Keep embed iframes strictly out of `streams` so primary playback always receives direct HLS (.m3u8)
+  const embeds = [];
   const ravokFrame = frames.find((frame) => /ravok/i.test(new URL(frame.url).hostname));
   if (ravokFrame && ravokTracks.length) {
-    streams.push({
+    embeds.push({
       url: ravokFrame.url,
       type: "embed",
-      server: "Ravok",
+      server: ravokFrame.server || "Ravok",
       referer: page.url,
-      priority: 4,
-      isActive: streams.length === 0,
+      priority: 2,
       ...(defaultLanguageInfo ? { language: defaultLanguageInfo.name, languageCode: defaultLanguageInfo.code } : {}),
       availableLanguages,
     });
@@ -1543,34 +1551,43 @@ async function handleWatch(request, anilistId, audio, slugOrNumber) {
     if (frame === ravokFrame) continue;
     const variants = frame.languages;
     if (variants.length) {
-      const preferred = variants.find((item) => normalizeLanguageCode(item.language) === defaultLanguage)
-        ?? variants.find((item) => normalizeLanguageCode(item.language) === "hin")
-        ?? variants[0];
       for (const variant of variants) {
         const norm = normalizeLanguageEntry("", variant.language);
-        streams.push({
+        embeds.push({
           url: variant.url,
           type: "embed",
           server: frame.server,
           referer: page.url,
-          priority: 3,
-          isActive: !streams.some((s) => s.isActive) && variant === preferred,
+          priority: 1,
           language: norm.name,
           languageCode: norm.code,
           availableLanguages,
         });
       }
     } else {
-      streams.push({
+      embeds.push({
         url: frame.url,
         type: "embed",
         server: frame.server,
         referer: page.url,
-        priority: 3,
-        isActive: !streams.some((s) => s.isActive),
+        priority: 1,
       });
     }
   }
+
+  if (streams.length === 0) {
+    return json({
+      anilistId: Number(anilistId),
+      episode: Number(episode.number),
+      providerEpisode: episode.number,
+      audio,
+      error: `AnimeSalt returned no direct HLS (.m3u8) streams for AniList ${anilistId} ep ${episode.number}`,
+      embeds,
+    }, 404);
+  }
+
+  streams.sort((a, b) => Number(Boolean(b.isActive)) - Number(Boolean(a.isActive)) || (b.priority - a.priority));
+  const primaryHls = streams.find((s) => s.isActive) ?? streams[0];
 
   // Pre-warm rewritten master manifest (plus default variant in background) so player avoids cold latency
   if (ravok?.manifest && defaultLanguage) {
@@ -1593,7 +1610,7 @@ async function handleWatch(request, anilistId, audio, slugOrNumber) {
               const headers = isAsCdn
                 ? { "User-Agent": UA, Accept: "*/*", Origin: embedOrigin }
                 : { "User-Agent": UA, Accept: "*/*", Referer: ravok.embedUrl };
-              const up = await fetchWithRetry(variantTarget.href, { method: "GET", headers }, 6000, 0);
+              const up = await fetchWithRetry(variantTarget.href, { method: "GET", headers }, 9000, 0);
               if (!up.ok) return { errorStatus: up.status };
               const txt = (await up.text()).replace(/^\uFEFF/, "").trimStart();
               if (!txt.startsWith("#EXTM3U")) return { isManifest: false };
@@ -1614,11 +1631,14 @@ async function handleWatch(request, anilistId, audio, slugOrNumber) {
     episode: Number(episode.number),
     providerEpisode: episode.number,
     audio,
+    url: primaryHls?.url || "",
+    isM3U8: true,
     defaultLanguage,
     defaultLanguageInfo,
     availableLanguages,
     streamsByLanguage,
     streams,
+    embeds,
   });
 }
 

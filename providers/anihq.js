@@ -15,7 +15,7 @@ import { findVideoExtractor } from "../extractors/index.js";
 import { fetchWithRetry, withTimeout } from "../core/http.js";
 import { getAsync, setAsync, isFresh, SHOW_IDENTITY_TTL } from "../core/smartcache.js";
 
-const ANIHQ_CATALOG_TIMEOUT_MS = 4500;
+const ANIHQ_CATALOG_TIMEOUT_MS = 9000;
 
 const SITE = "https://anihq.cc";
 const REST = `${SITE}/wp-json/wp/v2`;

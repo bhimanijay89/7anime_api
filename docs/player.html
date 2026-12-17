@@ -1277,7 +1277,7 @@
   async function testProviderEndpoint(provider, id, ep, audio, extra = {}) {
     try {
       let watchPath = "";
-      const timeoutMs = (provider === "animesalt" || provider === "nxsha") ? 18000 : 10000;
+      const timeoutMs = (provider === "animesalt" || provider === "nxsha") ? 25000 : 15000;
 
       if (provider === "nxsha") {
         const tmdbId = String(extra.tmdbId || "").trim();
