@@ -568,7 +568,7 @@
       <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
         <button class="preset-btn" id="btnServer1" onclick="switchToServer(1)">⚡ Server 1 (Auto Waterfall)</button>
         <button class="preset-btn" id="btnServer2Salt" onclick="switchToServer(2)">🌐 Server 2: AnimeSalt</button>
-        <button class="preset-btn" id="btnServer3Nxsha" onclick="switchToServer(3)">🇮🇳 Server 3: Nxsha</button>
+        <button class="preset-btn" id="btnServer3Nxsha" disabled title="Server 3 (Nxsha) is temporarily disabled" style="opacity:0.45; cursor:not-allowed;" onclick="switchToServer(3)">🚫 Server 3: Nxsha (Temporarily Disabled)</button>
         <span id="watchdogStatus" style="font-size:12px; color:var(--muted);"></span>
       </div>
       <div id="langPillsBar" style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;"></div>
@@ -630,10 +630,10 @@
         <span>▶ Play Server 1 (Auto)</span>
       </button>
       <button type="button" class="btn-main" style="background: linear-gradient(135deg, #0ea5e9, #6366f1);" id="scanBtn" onclick="scanAllProviders()">
-        <span>⚡ Scan 6 Providers</span>
+        <span>⚡ Scan 5 Providers</span>
       </button>
-      <button type="button" class="btn-main" style="background: linear-gradient(135deg, #10b981, #059669);" id="scanNxshaBtn" onclick="scanNxshaOnly()">
-        <span>⚡ Scan Nxsha</span>
+      <button type="button" class="btn-main" id="scanNxshaBtn" disabled title="Server 3 (Nxsha) is temporarily disabled" style="background: rgba(148, 163, 184, 0.2); color: var(--muted); cursor: not-allowed; box-shadow: none;" onclick="scanNxshaOnly()">
+        <span>🚫 Scan Nxsha (Temporarily Disabled)</span>
       </button>
       <button type="button" id="autoDownloadBtn" class="dl-btn" style="padding: 11px 18px; border-radius: 8px; font-size: 13px;" onclick="triggerAutoDownload()">
         <span>⬇️ Download Episode MP4</span>
@@ -667,7 +667,7 @@
       <tbody id="resultsBody">
         <tr>
           <td colspan="5" style="text-align:center; padding: 32px; color:var(--muted);">
-            Click <strong>"▶ Play Server 1 (Auto)"</strong> for instant sequential playback with auto failover, or <strong>"⚡ Scan 6 Providers"</strong> to inspect all sources.
+            Click <strong>"▶ Play Server 1 (Auto)"</strong> for instant sequential playback with auto failover, or <strong>"⚡ Scan 5 Providers"</strong> to inspect all sources.
           </td>
         </tr>
       </tbody>
@@ -696,14 +696,10 @@
 </div>
 
 <script>
-  const PROVIDERS = [
-    "anikoto",
-    "anipm",
-    "pahenime",
-    "animesalt",
-    "nxsha",
-    "anihq"
-  ];
+  const ENABLE_SERVER_3 = false;
+  const PROVIDERS = ENABLE_SERVER_3
+    ? ["anikoto", "anipm", "pahenime", "animesalt", "nxsha", "anihq"]
+    : ["anikoto", "anipm", "pahenime", "animesalt", "anihq"];
 
   let currentHls = null;
   let stallTimer = null;
@@ -977,6 +973,11 @@
       const playUrl = s.proxiedUrl || toBrowserPlayableUrl(s.url, s.referer || "");
       playStream(playUrl, s.type || "hls", `Server 1 (${autoPlayState.server1.provider}) — Ep ${autoPlayState.ep}`, autoPlayState.server1.subtitles || []);
       armStallWatchdog(`Server 1: ${autoPlayState.server1.provider}`);
+      return;
+    }
+
+    if (num === 3 && !ENABLE_SERVER_3) {
+      watchdogStatus.innerText = "Server 3 (Nxsha) is temporarily disabled.";
       return;
     }
 
@@ -1462,6 +1463,11 @@
   }
 
   async function scanNxshaOnly() {
+    if (!ENABLE_SERVER_3) {
+      const scanStatus = document.getElementById("scanStatus");
+      if (scanStatus) scanStatus.innerText = "Server 3 (Nxsha) is temporarily disabled.";
+      return;
+    }
     const id = document.getElementById("anilistId").value.trim();
     const tmdbId = (document.getElementById("tmdbId")?.value || "").trim();
     const imdbId = (document.getElementById("imdbId")?.value || "").trim();
@@ -1508,15 +1514,15 @@
     const scanStatus = document.getElementById("scanStatus");
     const tbody = document.getElementById("resultsBody");
 
-    if (!id && !tmdbId && !imdbId) {
-      return alert("Please enter an AniList ID, TMDB ID, or IMDb ID");
+    if (!id && (!ENABLE_SERVER_3 || (!tmdbId && !imdbId))) {
+      return alert(ENABLE_SERVER_3 ? "Please enter an AniList ID, TMDB ID, or IMDb ID" : "Please enter an AniList ID (Server 3 Nxsha is temporarily disabled)");
     }
 
-    const tmdbOnly = !id && Boolean(tmdbId || imdbId);
+    const tmdbOnly = ENABLE_SERVER_3 && !id && Boolean(tmdbId || imdbId);
     btn.disabled = true;
     scanStatus.innerText = tmdbOnly
       ? "TMDB/IMDb-only scan: skipping AniList providers and scanning Nxsha..."
-      : "Scanning 6 active providers...";
+      : `Scanning ${PROVIDERS.length} active providers...`;
     tbody.innerHTML = PROVIDERS.map(p => `
       <tr id="row-${p}">
         <td><strong>${p}</strong></td>

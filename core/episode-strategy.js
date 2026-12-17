@@ -22,6 +22,8 @@ const PROVIDER_TIMEOUTS = {
   nxsha: 20_000,
 };
 
+export const ENABLE_SERVER_3 = process.env.ENABLE_SERVER_3 === "true";
+
 export const SERVER1_PROVIDERS = ["anipm", "pahenime", "anikoto", "anihq"];
 export const SERVER2_PROVIDER = "animesalt";
 export const SERVER2_PROVIDERS = ["animesalt"];
@@ -103,7 +105,7 @@ export function resolveProviders(rawNames) {
   const unknown  = [];
   for (const raw of rawNames) {
     const name = PROVIDER_ALIASES[raw.toLowerCase()];
-    if (name) resolved.add(name);
+    if (name && (name !== SERVER3_PROVIDER || ENABLE_SERVER_3)) resolved.add(name);
     else unknown.push(raw);
   }
   return { resolved, unknown };
@@ -154,7 +156,9 @@ export async function buildEpisodesWithCache(anilistId, media, anizip) {
     ["pahenime",  () => withCache(`epv:match4:pahenime:${anilistId}`,  status, () => pahenimeEpisodes(anilistId, ctx))],
     ["anipm",     () => withCache(`epv:match3:anipm:${anilistId}`,     status, () => anipmEpisodes(anilistId, ctx))],
     ["animesalt", () => withCache(`epv:match4:animesalt:${anilistId}`, status, () => animesaltEpisodes(anilistId, ctx), ANIMESALT_STATIC_TTL)],
-    ["nxsha",     () => withCache(`epv:match4:nxsha:${anilistId}`,     status, () => nxshaEpisodes(anilistId, ctx), NXSHA_STATIC_TTL)],
+    ...(ENABLE_SERVER_3
+      ? [["nxsha", () => withCache(`epv:match4:nxsha:${anilistId}`, status, () => nxshaEpisodes(anilistId, ctx), NXSHA_STATIC_TTL)]]
+      : []),
   ];
 
   const settled = await Promise.allSettled(

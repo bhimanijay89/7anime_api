@@ -10,19 +10,15 @@ import anipmHandler from "../providers/anipm.js";
 import animesaltHandler, { getEpisodes as getAnimesaltEpisodes } from "../providers/animesalt.js";
 import nxshaHandler from "../providers/nxsha.js";
 
+import { ENABLE_SERVER_3 } from "../core/episode-strategy.js";
 import { resolveLangDisplayLabel, sanitizeCleanTitle } from "./download-service.js";
 
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
 
-export const ACTIVE_PROVIDERS = [
-  "anipm",
-  "anihq",
-  "anikoto",
-  "pahenime",
-  "animesalt",
-  "nxsha",
-];
+export const ACTIVE_PROVIDERS = ENABLE_SERVER_3
+  ? ["anipm", "anihq", "anikoto", "pahenime", "animesalt", "nxsha"]
+  : ["anipm", "anihq", "anikoto", "pahenime", "animesalt"];
 
 const PROVIDER_ALIASES = {
   paheanime: "pahenime",
@@ -501,6 +497,12 @@ export async function resolveEpisodeDownloads(request, routeProvider = null) {
   const url = new URL(request.url, origin);
   const parsed = parseDownloadParams(url, routeProvider);
   const { anilistId, provider, category, episodeToken, server, lang } = parsed;
+  if (!ENABLE_SERVER_3 && (provider === "nxsha" || server === "3" || normalizeProviderName(routeProvider) === "nxsha")) {
+    throw Object.assign(
+      new Error("Server 3 (Nxsha) is temporarily disabled"),
+      { status: 503, server: 3, provider: "nxsha", disabled: true }
+    );
+  }
 
   const cacheKey = `dl:v1:${origin}:${provider || "unified"}:${anilistId}:${category}:${episodeToken}:${server.toLowerCase() || "all"}:${lang.toLowerCase() || "default"}`;
   const cached = await getAsync(cacheKey);

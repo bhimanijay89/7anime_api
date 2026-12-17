@@ -10,6 +10,7 @@ import path, { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { brotliCompress, gzip, constants as zlibConstants } from "node:zlib";
 import worker from "./index.js";
+import { ENABLE_SERVER_3 } from "./core/episode-strategy.js";
 import { initHttpKeepAlive, getPublicBaseUrl } from "./core/http.js";
 
 const brotliAsync = promisify(brotliCompress);
@@ -142,6 +143,10 @@ async function handleDownload(req, res) {
     }
 
     const isServer3Direct = serverNum === "3" || provider === "nxsha";
+    if (isServer3Direct && !ENABLE_SERVER_3) {
+      res.writeHead(503, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" });
+      return res.end(JSON.stringify({ ok: false, server: 3, provider: "nxsha", disabled: true, error: "Server 3 (Nxsha) is temporarily disabled" }));
+    }
     if (isServer3Direct && !tmdbId && !imdbId && !streamUrl) {
       res.writeHead(400, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" });
       return res.end(JSON.stringify({ ok: false, success: false, error: "Nxsha (server=3) requires tmdbId or imdbId" }));

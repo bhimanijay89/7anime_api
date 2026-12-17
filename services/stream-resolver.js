@@ -10,6 +10,7 @@ import {
 } from "../core/smartcache.js";
 import {
   buildFilteredEpisodesWithCache,
+  ENABLE_SERVER_3,
   SERVER1_PROVIDERS,
   SERVER2_PROVIDER,
   SERVER3_PROVIDER,
@@ -387,8 +388,14 @@ export async function resolveAutoStream(request, params = {}) {
 
   const forceFresh = ["1", "true", "yes"].includes(String(url.searchParams.get("fresh") || url.searchParams.get("refresh") || "").trim().toLowerCase());
 
-  // Server 3 (Nxsha) uses tmdbId or imdbId directly — zero AniList lookup overhead
+  // Server 3 (Nxsha) feature gate + direct tmdbId/imdbId handling
   if (serverNum === 3) {
+    if (!ENABLE_SERVER_3) {
+      throw Object.assign(
+        new Error("Server 3 (Nxsha) is temporarily disabled"),
+        { status: 503, server: 3, provider: "nxsha", disabled: true }
+      );
+    }
     const validTmdb = /^\d+$/.test(tmdbId) && Number(tmdbId) > 0 ? tmdbId : "";
     const validImdb = /^tt\d+$/i.test(imdbId) ? imdbId.toLowerCase() : "";
     if (!validTmdb && !validImdb) {

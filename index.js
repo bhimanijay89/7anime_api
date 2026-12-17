@@ -8,7 +8,7 @@ import anipmHandler                from "./providers/anipm.js";
 import animesaltHandler            from "./providers/animesalt.js";
 import nxshaHandler                from "./providers/nxsha.js";
 import { getEpisodesResponse, getFilteredEpisodesResponse } from "./core/episode-cache.js";
-import { resolveProviders }         from "./core/episode-strategy.js";
+import { ENABLE_SERVER_3, resolveProviders } from "./core/episode-strategy.js";
 import { resolveEpisodeDownloads }  from "./services/download-resolver.js";
 import { handleHlsProxy }           from "./services/hls-proxy.js";
 import { handleAutoStreamRequest, resolveAutoStream, getStreamCacheStatus } from "./services/stream-resolver.js";
@@ -42,6 +42,14 @@ function json(data, status = 200, extraHeaders = {}) {
 const watchInflight = new Map();
 const mapInflight = new Map();
 const SIGNED_STREAM_WATCH_TTL = 60_000;
+
+const SERVER_3_DISABLED_RESPONSE = {
+  ok: false,
+  server: 3,
+  provider: "nxsha",
+  disabled: true,
+  error: "Server 3 (Nxsha) is temporarily disabled",
+};
 
 async function cachedWatch(cacheKey, handlerFn, ttl = WATCH_TTL) {
   const entry = await getAsync(cacheKey);
@@ -131,6 +139,9 @@ export default {
     m = path.match(/^\/episodes\/((?:[\w-]+\/)+)(\d+)\/?$/i);
     if (m) {
       const rawNames  = m[1].replace(/\/$/, "").split("/");
+      if (!ENABLE_SERVER_3 && rawNames.length === 1 && rawNames[0].toLowerCase() === "nxsha") {
+        return json(SERVER_3_DISABLED_RESPONSE, 503);
+      }
       const anilistId = m[2];
       const includeMap = url.searchParams.get("map") !== "false";
       const { resolved, unknown } = resolveProviders(rawNames);
@@ -203,6 +214,7 @@ export default {
           "Cache-Control": "public, max-age=300, stale-while-revalidate=1800",
         });
       } catch (e) {
+        if (e.disabled) return json(SERVER_3_DISABLED_RESPONSE, e.status ?? 503);
         return json({ ok: false, success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
       }
     }
@@ -212,6 +224,7 @@ export default {
       try {
         return await handleAutoStreamRequest(request, { anilistId: m[1], category: m[2], episode: m[3] });
       } catch (e) {
+        if (e.disabled) return json(SERVER_3_DISABLED_RESPONSE, e.status ?? 503);
         return json({ ok: false, success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
       }
     }
@@ -224,6 +237,7 @@ export default {
           "Cache-Control": "public, max-age=300, stale-while-revalidate=1800",
         });
       } catch (e) {
+        if (e.disabled) return json(SERVER_3_DISABLED_RESPONSE, e.status ?? 503);
         return json({ ok: false, success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
       }
     }
@@ -234,10 +248,14 @@ export default {
 
     m = path.match(/^\/api\/([a-z0-9_-]+)\/download\/?$/i);
     if (m) {
+      if (!ENABLE_SERVER_3 && m[1].toLowerCase() === "nxsha") {
+        return json(SERVER_3_DISABLED_RESPONSE, 503);
+      }
       try {
         const result = await resolveEpisodeDownloads(request, m[1]);
         return json(result, 200);
       } catch (e) {
+        if (e.disabled) return json(SERVER_3_DISABLED_RESPONSE, e.status ?? 503);
         return json({ success: false, error: e.message }, e.status ?? 500);
       }
     }
@@ -247,6 +265,7 @@ export default {
         const result = await resolveEpisodeDownloads(request, null);
         return json(result, 200);
       } catch (e) {
+        if (e.disabled) return json(SERVER_3_DISABLED_RESPONSE, e.status ?? 503);
         return json({ success: false, error: e.message }, e.status ?? 500);
       }
     }
@@ -313,6 +332,9 @@ export default {
 
     m = path.match(/^\/watch\/nxsha\/([^/]+)\/(sub|dub)\/([^/]+)\/?$/i);
     if (m) {
+      if (!ENABLE_SERVER_3) {
+        return json(SERVER_3_DISABLED_RESPONSE, 503);
+      }
       const [, id, audio, ep] = m;
       const origin = getPublicBaseUrl(request);
       const lang = (url.searchParams.get("lang") ?? "").trim().toLowerCase() || "default";
@@ -329,6 +351,9 @@ export default {
     }
 
     if (/^\/stream\/nxsha\//i.test(path)) {
+      if (!ENABLE_SERVER_3) {
+        return json(SERVER_3_DISABLED_RESPONSE, 503);
+      }
       return nxshaHandler.fetch(request);
     }
 
@@ -337,17 +362,13 @@ export default {
     const apiInfoPayload = {
       name: `7Anime API ${env?.API_VERSION ?? "unknown"}`,
       cache: _CACHE_ENABLED,
-      providers: [
-        "anihq",
-        "anikoto",
-        "pahenime",
-        "anipm",
-        "animesalt",
-        "nxsha",
-      ],
+      server3Enabled: ENABLE_SERVER_3,
+      providers: ENABLE_SERVER_3
+        ? ["anihq", "anikoto", "pahenime", "anipm", "animesalt", "nxsha"]
+        : ["anihq", "anikoto", "pahenime", "anipm", "animesalt"],
       server1Providers: ["anipm", "pahenime", "anikoto", "anihq"],
       server2Providers: ["animesalt"],
-      server3Providers: ["nxsha"],
+      server3Providers: ENABLE_SERVER_3 ? ["nxsha"] : [],
       routes: [
         "/api-info",
         "/map/:anilistId",

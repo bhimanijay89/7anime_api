@@ -186,9 +186,11 @@ if (!fs.existsSync(DOWNLOAD_TEMP_DIR)) {
   fs.mkdirSync(DOWNLOAD_TEMP_DIR, { recursive: true });
 }
 
+import { ENABLE_SERVER_3 } from "../core/episode-strategy.js";
+
 export const SERVER1_DOWNLOAD_POOL = ["anipm", "pahenime", "anikoto", "anihq"];
 export const SERVER2_DOWNLOAD_POOL = ["animesalt"];
-export const SERVER3_DOWNLOAD_POOL = ["nxsha"];
+export const SERVER3_DOWNLOAD_POOL = ENABLE_SERVER_3 ? ["nxsha"] : [];
 export const PROVIDER_PRIORITY = [...SERVER1_DOWNLOAD_POOL, ...SERVER2_DOWNLOAD_POOL, ...SERVER3_DOWNLOAD_POOL];
 
 const MULTI_LANG_CODES = new Set([
@@ -212,10 +214,16 @@ export function resolveDownloadPool({ server = "", provider = "", lang = "", mul
   const isMultiLangCode = Boolean(normLang && MULTI_LANG_CODES.has(normLang));
 
   if (normServer === "3" || (normServer !== "1" && normServer !== "2" && normProv === "nxsha")) {
+    if (!ENABLE_SERVER_3) {
+      throw Object.assign(
+        new Error("Server 3 (Nxsha) is temporarily disabled"),
+        { status: 503, server: 3, provider: "nxsha", disabled: true }
+      );
+    }
     return {
       poolMode: "server3",
       preferredProvider: "nxsha",
-      normalizedLang: normLang || "hin",
+      normalizedLang: normLang || "hi",
       providersToTry: [...SERVER3_DOWNLOAD_POOL],
     };
   }
