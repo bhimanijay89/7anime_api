@@ -266,12 +266,15 @@ async function pool(items, limit, worker) {
 
 async function isPlayableHlsManifest(url, referer, originHeader) {
   try {
+    const isNitrox = /itsnitrox\.tech/i.test(url);
+    const effRef = isNitrox ? "https://nxsha.space/" : (referer || "https://nxsha.space/");
+    const effOrigin = isNitrox ? "https://nxsha.space" : (originHeader || "https://nxsha.space");
     const res = await fetchWithTimeout(url, {
       headers: {
         "User-Agent": UA,
         Accept: "application/vnd.apple.mpegurl,*/*",
-        ...(referer ? { Referer: referer } : {}),
-        ...(originHeader ? { Origin: originHeader } : {}),
+        Referer: effRef,
+        Origin: effOrigin,
       },
     }, 3500);
     if (!res.ok) return false;
@@ -328,10 +331,10 @@ async function extractNxshaSources(tmdbId, type, season, episode, imdbId = "") {
           .filter((s) => s && !s.isEmbed && typeof s.url === "string" && /^https?:\/\//i.test(s.url))
           .map((s) => {
             const hdrs = s.headers || {};
-            const isWorker = /workers\.dev/i.test(s.url);
+            const forceNxshaRef = /workers\.dev|itsnitrox\.tech/i.test(s.url);
             const rawRef = hdrs.Referer || hdrs.referer || "";
-            const referer = isWorker ? `${apiBase}/` : (rawRef || `${apiBase}/`);
-            const originHeader = isWorker ? apiBase : (hdrs.Origin || hdrs.origin || apiBase);
+            const referer = forceNxshaRef ? "https://nxsha.space/" : (rawRef || `${apiBase}/`);
+            const originHeader = forceNxshaRef ? "https://nxsha.space" : (hdrs.Origin || hdrs.origin || apiBase);
             const langInfo = detectLanguageInfo(s, server);
             const isHls = s.type === "m3u8" || s.type === "hls" || /\.m3u8(?:$|\?)/i.test(s.url);
             return {

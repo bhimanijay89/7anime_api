@@ -1146,7 +1146,7 @@ async function handleStream(request, rawSlug, rawAudio) {
     const upstream = await fetchWithRetry(upstreamUrl, {
       method: request.method === "HEAD" ? "HEAD" : "GET",
       headers,
-    }, 6000, 1);
+    }, resourceParam ? 25_000 : 6000, 1);
     if (!upstream.ok) {
       return json({ success: false, error: `AnimeSalt media request failed (HTTP ${upstream.status})` }, upstream.status >= 400 ? upstream.status : 502);
     }

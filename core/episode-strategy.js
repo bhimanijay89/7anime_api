@@ -12,7 +12,15 @@ import { getEpisodes as nxshaEpisodes, NXSHA_STATIC_TTL } from "../providers/nxs
 
 const inflight  = new Map();
 const bgRunning = new Set();
-const PROVIDER_TIMEOUT_MS = 20_000;
+const PROVIDER_TIMEOUT_MS = 18_000;
+const PROVIDER_TIMEOUTS = {
+  pahenime: 4_500,
+  anikoto: 4_500,
+  anihq: 4_500,
+  anipm: 20_000,
+  animesalt: 25_000,
+  nxsha: 20_000,
+};
 
 export const SERVER1_PROVIDERS = ["anipm", "pahenime", "anikoto", "anihq"];
 export const SERVER2_PROVIDER = "animesalt";
@@ -75,7 +83,8 @@ function orderEpisodeFields(data) {
 }
 
 async function safe(label, fn) {
-  try   { return { ok: true,  data: orderEpisodeFields(await withTimeout(fn, PROVIDER_TIMEOUT_MS, `Provider ${label}`)) }; }
+  const timeoutMs = PROVIDER_TIMEOUTS[label] ?? PROVIDER_TIMEOUT_MS;
+  try   { return { ok: true,  data: orderEpisodeFields(await withTimeout(fn, timeoutMs, `Provider ${label}`)) }; }
   catch (e) { console.error(`[ep:${label}]`, e.message); return { ok: false, error: e.message, stack: e.stack }; }
 }
 

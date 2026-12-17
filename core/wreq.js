@@ -1,3 +1,5 @@
+import { withTimeout } from "./http.js";
+
 const sessions = new Map();
 
 function sessionKey(name, browser, os) {
@@ -25,18 +27,21 @@ export async function wreqFetch(url, options = {}) {
     browser = "chrome_149",
     os = "windows",
     warm = [],
+    timeoutMs = 15_000,
     ...request
   } = options;
-  const client = await getSession(session, browser, os);
-  for (const item of warm) {
-    await client.fetch(item.url, {
-      method: item.method ?? "GET",
-      headers: item.headers,
-      body: item.body,
-      redirect: item.redirect ?? "follow",
-    });
-  }
-  return client.fetch(url, request);
+  return withTimeout(async () => {
+    const client = await getSession(session, browser, os);
+    for (const item of warm) {
+      await client.fetch(item.url, {
+        method: item.method ?? "GET",
+        headers: item.headers,
+        body: item.body,
+        redirect: item.redirect ?? "follow",
+      });
+    }
+    return client.fetch(url, request);
+  }, timeoutMs, `wreqFetch ${url}`);
 }
 
 export async function closeWreqSessions() {

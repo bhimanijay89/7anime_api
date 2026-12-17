@@ -23,7 +23,7 @@ import animesaltHandler, { getEpisodes as getAnimesaltEpisodes } from "../provid
 import nxshaHandler from "../providers/nxsha.js";
 
 const WINNER_TTL = 4 * 24 * 60 * 60 * 1000; // 345,600s (4 days)
-const STEP_TIMEOUT_MS = 14_000;
+const STEP_TIMEOUT_MS = 20_000;
 const HEDGE_DELAY_MS = 650;
 const SERVER2_TIMEOUT_MS = 25_000;
 const SERVER3_TIMEOUT_MS = 25_000;

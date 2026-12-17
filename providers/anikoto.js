@@ -1,6 +1,9 @@
 import { getMedia } from '../core/anilist.js';
+import { fetchWithTimeout, withTimeout } from "../core/http.js";
 import { extractMegaPlayDetails } from "../extractors/megaplay.js";
 import { buildTitleSearchQueries, buildTitles, decodeEntities, titleIdentityScore, titleMarkersConflict } from "../core/new-provider-utils.js";
+
+const ANIKOTO_CATALOG_TIMEOUT_MS = 4500;
 
 // AniKoto rotates domains (anikoto.cz -> anikototv.to -> anikototv.bz ...).
 // The old hosts keep serving as redirects, so resolve the live origin once and
@@ -21,10 +24,10 @@ async function anikotoBase({ force = false } = {}) {
   const candidates = [ANIKOTO_BASE, ...ANIKOTO_KNOWN_HOSTS].filter(Boolean);
   for (const host of [...new Set(candidates)]) {
     try {
-      const res = await fetch(`${host}/`, {
+      const res = await fetchWithTimeout(`${host}/`, {
         headers: { "User-Agent": UA, Accept: "text/html,*/*" },
         redirect: "follow",
-      });
+      }, ANIKOTO_CATALOG_TIMEOUT_MS);
       if (!res.ok) continue;
       const origin = new URL(res.url).origin;
       if (!origin || !/^https?:$/.test(new URL(origin).protocol)) continue;
@@ -55,7 +58,7 @@ function normalize(s) {
 }
 
 async function httpGet(url, headers = {}) {
-  const res = await fetch(url, { headers: { "User-Agent": UA, Accept: "text/html,*/*", ...headers } });
+  const res = await fetchWithTimeout(url, { headers: { "User-Agent": UA, Accept: "text/html,*/*", ...headers } }, ANIKOTO_CATALOG_TIMEOUT_MS);
   if (!res.ok) {
     const _raw = await res.text().catch(() => null);
     const _e = new Error(`HTTP ${res.status} fetching ${url}`);
@@ -66,7 +69,7 @@ async function httpGet(url, headers = {}) {
 }
 
 async function getJSON(url, headers = {}) {
-  const res = await fetch(url, { headers: { "User-Agent": UA, Accept: "application/json,*/*", ...headers } });
+  const res = await fetchWithTimeout(url, { headers: { "User-Agent": UA, Accept: "application/json,*/*", ...headers } }, ANIKOTO_CATALOG_TIMEOUT_MS);
   if (!res.ok) {
     const _raw = await res.text().catch(() => null);
     const _e = new Error(`HTTP ${res.status} fetching ${url}`);
@@ -367,7 +370,11 @@ export async function getEpisodes(anilistId, ctx = {}) {
   if (!media) throw new Error(`Could not resolve media for AniList ID: ${anilistId}`);
 
   const anizipRes = ctx.anizip ?? await getJSON(`${ANIZIP}?anilist_id=${anilistId}`).catch(() => null);
-  const show = await findAnikotoShow(media, anizipRes);
+  const show = await withTimeout(
+    () => findAnikotoShow(media, anizipRes),
+    ANIKOTO_CATALOG_TIMEOUT_MS,
+    "Anikoto catalog lookup"
+  );
   const sub = [];
   const dub = [];
   for (const row of show.episodes) {

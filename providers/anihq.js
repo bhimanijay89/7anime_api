@@ -12,8 +12,10 @@ import {
   titleScore,
 } from "../core/new-provider-utils.js";
 import { findVideoExtractor } from "../extractors/index.js";
-import { fetchWithRetry } from "../core/http.js";
+import { fetchWithRetry, withTimeout } from "../core/http.js";
 import { getAsync, setAsync, isFresh, SHOW_IDENTITY_TTL } from "../core/smartcache.js";
+
+const ANIHQ_CATALOG_TIMEOUT_MS = 4500;
 
 const SITE = "https://anihq.cc";
 const REST = `${SITE}/wp-json/wp/v2`;
@@ -43,7 +45,7 @@ async function fetchHtml(url, referer = `${SITE}/`) {
       Referer: referer,
     },
     redirect: "follow",
-  }, 6000, 1);
+  }, ANIHQ_CATALOG_TIMEOUT_MS, 0);
   const raw = await response.text();
   if (!response.ok) {
     const error = new Error(`AniHQ HTTP ${response.status}: ${url}`);
@@ -396,7 +398,11 @@ function episodeList(anilistId, audio, variant, ctx) {
 export async function getEpisodes(anilistId, ctx = {}) {
   const media = ctx.media ?? await getMedia(anilistId);
   const localCtx = { ...ctx, media };
-  const series = await resolveSeries(anilistId, localCtx);
+  const series = await withTimeout(
+    () => resolveSeries(anilistId, localCtx),
+    ANIHQ_CATALOG_TIMEOUT_MS,
+    "AniHQ catalog lookup"
+  );
   const sub = episodeList(anilistId, "sub", series.variants.sub, localCtx);
   const dub = episodeList(anilistId, "dub", series.variants.dub, localCtx);
   if (!sub.length && !dub.length) throw new Error(`AniHQ has no episodes for AniList ${anilistId}`);

@@ -554,23 +554,35 @@
     <div>
       <label>Quick Presets</label>
       <div class="preset-pills" style="margin-top:6px;">
-        <button class="preset-btn" onclick="selectPreset(151807, 'Solo Leveling')">Solo Leveling (151807)</button>
-        <button class="preset-btn" onclick="selectPreset(21, 'One Piece')">One Piece (21)</button>
-        <button class="preset-btn" onclick="selectPreset(20, 'Naruto')">Naruto (20)</button>
-        <button class="preset-btn" onclick="selectPreset(113415, 'Jujutsu Kaisen')">Jujutsu Kaisen (113415)</button>
-        <button class="preset-btn" onclick="selectPreset(101922, 'Demon Slayer')">Demon Slayer (101922)</button>
-        <button class="preset-btn" onclick="selectPreset(16498, 'Attack on Titan')">Attack on Titan (16498)</button>
-        <button class="preset-btn" onclick="selectPreset(114535, 'Chainsaw Man')">Chainsaw Man (114535)</button>
-        <button class="preset-btn" onclick="selectPreset(1535, 'Death Note')">Death Note (1535)</button>
+        <button class="preset-btn" onclick="selectPreset(151807, 'Solo Leveling', '127532', 'tt21209876', 1)">Solo Leveling (151807)</button>
+        <button class="preset-btn" onclick="selectPreset(21, 'One Piece', '37854', 'tt0388629', 1)">One Piece (21)</button>
+        <button class="preset-btn" onclick="selectPreset(20, 'Naruto', '46260', 'tt0409591', 1)">Naruto (20)</button>
+        <button class="preset-btn" onclick="selectPreset(113415, 'Jujutsu Kaisen', '95479', 'tt12343534', 1)">Jujutsu Kaisen (113415)</button>
+        <button class="preset-btn" onclick="selectPreset(101922, 'Demon Slayer', '85937', 'tt9335498', 1)">Demon Slayer (101922)</button>
+        <button class="preset-btn" onclick="selectPreset(16498, 'Attack on Titan', '1429', 'tt2560140', 1)">Attack on Titan (16498)</button>
+        <button class="preset-btn" onclick="selectPreset(114535, 'Chainsaw Man', '114410', 'tt13616990', 1)">Chainsaw Man (114535)</button>
+        <button class="preset-btn" onclick="selectPreset(1535, 'Death Note', '13916', 'tt0877057', 1)">Death Note (1535)</button>
       </div>
     </div>
 
     <div class="control-row">
-      <div class="input-group" style="max-width: 180px;">
+      <div class="input-group" style="max-width: 140px;">
         <label for="anilistId">AniList ID</label>
         <input type="number" id="anilistId" value="151807" placeholder="e.g. 151807"/>
       </div>
-      <div class="input-group" style="max-width: 120px;">
+      <div class="input-group" style="max-width: 130px;">
+        <label for="tmdbId">TMDB ID (Nxsha)</label>
+        <input type="number" id="tmdbId" value="127532" placeholder="e.g. 37854"/>
+      </div>
+      <div class="input-group" style="max-width: 130px;">
+        <label for="imdbId">IMDb ID (Opt)</label>
+        <input type="text" id="imdbId" value="tt21209876" placeholder="e.g. tt0388629"/>
+      </div>
+      <div class="input-group" style="max-width: 90px;">
+        <label for="seasonNum">Season</label>
+        <input type="number" id="seasonNum" value="1" min="1"/>
+      </div>
+      <div class="input-group" style="max-width: 95px;">
         <label for="epNum">Episode</label>
         <input type="number" id="epNum" value="1" min="1"/>
       </div>
@@ -771,11 +783,18 @@
     return langLabel ? `${raw} - Episode ${ep} (${langLabel})` : `${raw} - Episode ${ep}`;
   }
 
-  function selectPreset(id, title) {
+  function selectPreset(id, title, tmdbId = "", imdbId = "", season = 1) {
     document.getElementById("anilistId").value = id;
+    const tmdbEl = document.getElementById("tmdbId");
+    const imdbEl = document.getElementById("imdbId");
+    const seasonEl = document.getElementById("seasonNum");
+    if (tmdbEl) tmdbEl.value = tmdbId || "";
+    if (imdbEl) imdbEl.value = imdbId || "";
+    if (seasonEl) seasonEl.value = String(season || 1);
     window.activeAnimeId = String(id);
     window.activeAnimeTitle = title;
-    playerTitle.innerText = `Selected ${title} (ID: ${id}) — Click "Play Server 1 (Auto)" or "Scan 6 Providers"`;
+    const tmdbNote = tmdbId ? `, TMDB: ${tmdbId}` : "";
+    playerTitle.innerText = `Selected ${title} (ID: ${id}${tmdbNote}) — Click "Play Server 1 (Auto)" or "Scan 6 Providers"`;
   }
 
   function getDefaultLangCode(sourceObj) {
@@ -929,9 +948,25 @@
       const slot = num === 2 ? "server2" : "server3";
       const label = num === 2 ? "Server 2 (AnimeSalt)" : "Server 3 (Nxsha)";
       if (!autoPlayState[slot]?.stream) {
+        if (num === 3 && !autoPlayState.tmdbId && !autoPlayState.imdbId) {
+          watchdogStatus.innerText = "Server 3 (Nxsha) needs a TMDB ID or IMDb ID.";
+          return;
+        }
         watchdogStatus.innerText = `Loading ${label}...`;
         try {
-          const r = await fetch(`/watch/auto/${encodeURIComponent(autoPlayState.anilistId)}/${encodeURIComponent(autoPlayState.audio)}/${encodeURIComponent(autoPlayState.ep)}?server=${num}&lang=hin`);
+          const srvUrl = new URL(
+            `/watch/auto/${encodeURIComponent(autoPlayState.anilistId || autoPlayState.tmdbId || autoPlayState.imdbId)}/${encodeURIComponent(autoPlayState.audio)}/${encodeURIComponent(autoPlayState.ep)}`,
+            window.location.origin
+          );
+          srvUrl.searchParams.set("server", String(num));
+          srvUrl.searchParams.set("lang", "hin");
+          if (num === 3) {
+            if (autoPlayState.tmdbId) srvUrl.searchParams.set("tmdbId", autoPlayState.tmdbId);
+            if (autoPlayState.imdbId) srvUrl.searchParams.set("imdbId", autoPlayState.imdbId);
+            srvUrl.searchParams.set("season", String(autoPlayState.season || 1));
+            srvUrl.searchParams.set("type", "tv");
+          }
+          const r = await fetch(srvUrl.href);
           const d = await r.json();
           if (!r.ok || !d?.success) {
             watchdogStatus.innerText = d?.error || `${label} unavailable (HTTP ${r.status})`;
@@ -959,6 +994,9 @@
 
   async function playAutoWaterfall() {
     const id = document.getElementById("anilistId").value.trim();
+    const tmdbId = (document.getElementById("tmdbId")?.value || "").trim();
+    const imdbId = (document.getElementById("imdbId")?.value || "").trim();
+    const season = (document.getElementById("seasonNum")?.value || "1").trim() || "1";
     const ep = document.getElementById("epNum").value.trim() || "1";
     const audio = document.getElementById("audioSelect").value || "sub";
     if (!id) return alert("Please enter an AniList ID");
@@ -974,7 +1012,7 @@
       if (!res.ok || !data?.success) {
         watchdogStatus.innerText = data?.error || `HTTP ${res.status}`;
         document.getElementById("serverSwitchBar").style.display = "flex";
-        autoPlayState = { anilistId: id, ep, audio, activeServer: 1, server1: null, server2: null, server3: null, excluded: [], failoverInFlight: false };
+        autoPlayState = { anilistId: id, tmdbId, imdbId, season, ep, audio, activeServer: 1, server1: null, server2: null, server3: null, excluded: [], failoverInFlight: false };
         return;
       }
       if (data.title) {
@@ -983,6 +1021,9 @@
       }
       autoPlayState = {
         anilistId: id,
+        tmdbId,
+        imdbId,
+        season,
         ep,
         audio,
         activeServer: 1,
@@ -1057,6 +1098,10 @@
         if (currentHls) currentHls.destroy();
         currentHls = new Hls({
           enableWorker: true,
+          startLevel: -1,
+          maxBufferLength: 20,
+          maxMaxBufferLength: 40,
+          backBufferLength: 15,
           lowLatencyMode: false,
           progressive: false,
           manifestLoadingTimeOut: 25000,
@@ -1136,20 +1181,45 @@
     });
   }
 
-  async function testProviderEndpoint(provider, id, ep, audio) {
+  async function testProviderEndpoint(provider, id, ep, audio, extra = {}) {
     try {
-      const epRes = await fetch(`/episodes/${provider}/${id}?map=false`);
-      if (!epRes.ok) return { provider, status: "error", error: `HTTP ${epRes.status}` };
-      const epData = await epRes.json();
-      const pObj = epData[provider];
-      if (!pObj) return { provider, status: "not_found" };
+      let watchPath = "";
+      const timeoutMs = (provider === "animesalt" || provider === "nxsha") ? 18000 : 10000;
 
-      const epList = pObj.episodes?.[audio] || pObj.episodes?.sub || [];
-      const targetEp = epList.find(e => e.number == ep) || epList[0];
-      if (!targetEp) return { provider, status: "no_episodes" };
+      if (provider === "nxsha") {
+        const tmdbId = String(extra.tmdbId || "").trim();
+        const imdbId = String(extra.imdbId || "").trim();
+        const season = String(extra.season || "1").trim() || "1";
+        if (!tmdbId && !imdbId) {
+          return { provider, status: "needs_id", error: "Needs TMDB/IMDb ID" };
+        }
+        const targetId = tmdbId || imdbId;
+        const u = new URL(`/watch/nxsha/${encodeURIComponent(targetId)}/${encodeURIComponent(audio)}/${encodeURIComponent(ep)}`, window.location.origin);
+        u.searchParams.set("season", season);
+        u.searchParams.set("type", "tv");
+        if (tmdbId) u.searchParams.set("tmdbId", tmdbId);
+        if (imdbId) u.searchParams.set("imdbId", imdbId);
+        watchPath = `${u.pathname}${u.search}`;
+      } else {
+        const epRes = await fetch(`/episodes/${provider}/${id}?map=false`, {
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!epRes.ok) return { provider, status: "error", error: `HTTP ${epRes.status}` };
+        const epData = await epRes.json();
+        const pObj = epData[provider];
+        if (!pObj) return { provider, status: "not_found" };
+        if (pObj.error) return { provider, status: "error", error: pObj.error };
 
-      const watchPath = targetEp.id.startsWith("/") ? targetEp.id : `/${targetEp.id}`;
-      const watchRes = await fetch(watchPath);
+        const epList = pObj.episodes?.[audio] || pObj.episodes?.sub || [];
+        const targetEp = epList.find(e => e.number == ep) || epList[0];
+        if (!targetEp) return { provider, status: "no_episodes" };
+
+        watchPath = targetEp.id.startsWith("/") ? targetEp.id : `/${targetEp.id}`;
+      }
+
+      const watchRes = await fetch(watchPath, {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
       if (!watchRes.ok) return { provider, status: "error", error: `Watch HTTP ${watchRes.status}` };
       const watchData = await watchRes.json();
 
@@ -1173,12 +1243,18 @@
         watchPath
       };
     } catch (e) {
-      return { provider, status: "error", error: e.message };
+      const msg = e?.name === "TimeoutError" || /aborted/i.test(e?.message || "")
+        ? "Timed out (fail-fast)"
+        : e.message;
+      return { provider, status: "error", error: msg };
     }
   }
 
   async function scanAllProviders() {
     const id = document.getElementById("anilistId").value.trim();
+    const tmdbId = (document.getElementById("tmdbId")?.value || "").trim();
+    const imdbId = (document.getElementById("imdbId")?.value || "").trim();
+    const season = (document.getElementById("seasonNum")?.value || "1").trim() || "1";
     const ep = document.getElementById("epNum").value.trim() || 1;
     const audio = document.getElementById("audioSelect").value;
     const btn = document.getElementById("scanBtn");
@@ -1202,7 +1278,7 @@
     let successCount = 0;
 
     await Promise.all(PROVIDERS.map(async (p) => {
-      const res = await testProviderEndpoint(p, id, ep, audio);
+      const res = await testProviderEndpoint(p, id, ep, audio, { tmdbId, imdbId, season });
       const row = document.getElementById(`row-${p}`);
       if (!row) return;
 
@@ -1260,6 +1336,14 @@
               </a>
             </div>
           </td>
+        `;
+      } else if (res.status === "needs_id") {
+        row.innerHTML = `
+          <td><strong>${p}</strong></td>
+          <td><span class="status-badge badge-warn">⚠️ Needs TMDB/IMDb ID</span></td>
+          <td>—</td>
+          <td>—</td>
+          <td>—</td>
         `;
       } else if (res.status === "no_streams") {
         row.innerHTML = `
@@ -1405,6 +1489,15 @@
     dlUrl.searchParams.set("audio", audio);
     dlUrl.searchParams.set("server", serverParam);
     dlUrl.searchParams.set("quality", quality);
+    if (serverParam === "3") {
+      const tmdbVal = (autoPlayState?.tmdbId || document.getElementById("tmdbId")?.value || "").trim();
+      const imdbVal = (autoPlayState?.imdbId || document.getElementById("imdbId")?.value || "").trim();
+      const seasonVal = (autoPlayState?.season || document.getElementById("seasonNum")?.value || "1").trim() || "1";
+      if (tmdbVal) dlUrl.searchParams.set("tmdbId", tmdbVal);
+      if (imdbVal) dlUrl.searchParams.set("imdbId", imdbVal);
+      dlUrl.searchParams.set("season", seasonVal);
+      dlUrl.searchParams.set("type", "tv");
+    }
     const knownTitle = getResolvedTitleForId(id);
     if (knownTitle) dlUrl.searchParams.set("title", knownTitle);
     if (activeProv) dlUrl.searchParams.set("provider", activeProv);
@@ -1439,10 +1532,16 @@
     const explicitFilenameParam = isCustom || (knownTitle && knownTitle !== "Anime")
       ? `&filename=${encodeURIComponent(filenameBase + ".mp4")}`
       : "";
+    const nxshaTmdb = modalServer === "3" ? (document.getElementById("tmdbId")?.value || "").trim() : "";
+    const nxshaImdb = modalServer === "3" ? (document.getElementById("imdbId")?.value || "").trim() : "";
+    const nxshaSeason = modalServer === "3" ? ((document.getElementById("seasonNum")?.value || "1").trim() || "1") : "";
+    const nxshaParams = modalServer === "3"
+      ? `${nxshaTmdb ? `&tmdbId=${encodeURIComponent(nxshaTmdb)}` : ""}${nxshaImdb ? `&imdbId=${encodeURIComponent(nxshaImdb)}` : ""}&season=${encodeURIComponent(nxshaSeason)}&type=tv`
+      : "";
     const downloadUrl = isCustom
       ? `${window.location.origin}/download?url=${encodeURIComponent(data.streamUrl)}&filename=${encodeURIComponent(filenameBase)}.mp4&quality=${encodeURIComponent(quality)}`
-      : `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&server=${modalServer}&provider=${encodeURIComponent(providerKey)}${saltLang}${titleParam}&quality=${encodeURIComponent(quality)}${explicitFilenameParam}`;
-    const autoFallbackUrl = `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&server=${modalServer}${saltLang}${titleParam}&quality=${encodeURIComponent(quality)}${explicitFilenameParam}`;
+      : `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&server=${modalServer}&provider=${encodeURIComponent(providerKey)}${saltLang}${titleParam}&quality=${encodeURIComponent(quality)}${explicitFilenameParam}${nxshaParams}`;
+    const autoFallbackUrl = `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&server=${modalServer}${saltLang}${titleParam}&quality=${encodeURIComponent(quality)}${explicitFilenameParam}${nxshaParams}`;
 
     modalTitle.innerText = `⬇️ Download Video Options (${providerKey.toUpperCase()})`;
     let html = `
