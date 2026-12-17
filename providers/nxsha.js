@@ -230,7 +230,7 @@ async function fetchServers(params) {
   let lastErr = null;
   for (const base of API_BASES) {
     try {
-      const res = await apiGet(base, "/api/servers", params, 9000);
+      const res = await apiGet(base, "/api/servers", params, 8000, 1);
       const servers = Array.isArray(res?.servers)
         ? res.servers.filter(
             (s) =>
@@ -264,24 +264,26 @@ async function pool(items, limit, worker) {
   return out;
 }
 
-async function isPlayableHlsManifest(url, referer, originHeader) {
+async function probeHlsManifest(url, referer, originHeader) {
   try {
     const isNitrox = /itsnitrox\.tech/i.test(url);
-    const effRef = isNitrox ? "https://nxsha.space/" : (referer || "https://nxsha.space/");
-    const effOrigin = isNitrox ? "https://nxsha.space" : (originHeader || "https://nxsha.space");
+    const effRef = isNitrox ? "https://nxsha.space/" : referer;
+    const effOrigin = isNitrox ? "https://nxsha.space" : originHeader;
     const res = await fetchWithTimeout(url, {
       headers: {
         "User-Agent": UA,
         Accept: "application/vnd.apple.mpegurl,*/*",
-        Referer: effRef,
-        Origin: effOrigin,
+        ...(effRef ? { Referer: effRef } : {}),
+        ...(effOrigin ? { Origin: effOrigin } : {}),
       },
-    }, 3500);
-    if (!res.ok) return false;
+    }, 4500);
+    if (res.status === 404 || res.status === 410) return "dead";
+    if (!res.ok) return res.status === 403 ? "blocked" : "unknown";
     const txt = (await res.text()).replace(/^\uFEFF/, "").trimStart();
-    return txt.startsWith("#EXTM3U");
+    if (txt.startsWith("#EXTM3U")) return "ok";
+    return txt.startsWith("<") || txt.startsWith("{") ? "dead" : "unknown";
   } catch {
-    return false;
+    return "unknown";
   }
 }
 
@@ -331,10 +333,11 @@ async function extractNxshaSources(tmdbId, type, season, episode, imdbId = "") {
           .filter((s) => s && !s.isEmbed && typeof s.url === "string" && /^https?:\/\//i.test(s.url))
           .map((s) => {
             const hdrs = s.headers || {};
-            const forceNxshaRef = /workers\.dev|itsnitrox\.tech/i.test(s.url);
+            const isWorker = /workers\.dev/i.test(s.url);
+            const isNitrox = /itsnitrox\.tech/i.test(s.url);
             const rawRef = hdrs.Referer || hdrs.referer || "";
-            const referer = forceNxshaRef ? "https://nxsha.space/" : (rawRef || `${apiBase}/`);
-            const originHeader = forceNxshaRef ? "https://nxsha.space" : (hdrs.Origin || hdrs.origin || apiBase);
+            const referer = isNitrox ? "https://nxsha.space/" : (isWorker ? `${apiBase}/` : (rawRef || `${apiBase}/`));
+            const originHeader = isNitrox ? "https://nxsha.space" : (isWorker ? apiBase : (hdrs.Origin || hdrs.origin || apiBase));
             const langInfo = detectLanguageInfo(s, server);
             const isHls = s.type === "m3u8" || s.type === "hls" || /\.m3u8(?:$|\?)/i.test(s.url);
             return {
@@ -382,18 +385,47 @@ async function extractNxshaSources(tmdbId, type, season, episode, imdbId = "") {
     const probeResults = await Promise.all(
       toProbe.map(async (item) => ({
         url: item.url,
-        ok: await isPlayableHlsManifest(item.url, item.referer, item.originHeader),
+        status: await probeHlsManifest(item.url, item.referer, item.originHeader),
       }))
     );
-    const deadUrls = new Set(probeResults.filter((r) => !r.ok).map((r) => r.url));
+    const deadUrls = new Set(probeResults.filter((r) => r.status === "dead" || r.status === "blocked").map((r) => r.url));
+    const okUrls = new Set(probeResults.filter((r) => r.status === "ok").map((r) => r.url));
     const healthy = flat.filter((item) => !deadUrls.has(item.url));
-    const items = healthy.length ? healthy : flat;
+    // Never silently drop all Hindi sources if flat returned Hindi and non-404 probe failed
+    const hadHindi = flat.some((item) => item.languageCode === "hin");
+    const hasHealthyHindi = healthy.some((item) => item.languageCode === "hin");
+    const items = healthy.length
+      ? (hadHindi && !hasHealthyHindi
+          ? [...flat.filter((i) => i.languageCode === "hin" && !probeResults.some((r) => r.url === i.url && r.status === "dead")), ...healthy]
+          : healthy)
+      : flat;
+    items.sort((a, b) => Number(okUrls.has(b.url)) - Number(okUrls.has(a.url)));
 
     const payload = { apiBase, items };
     setBounded(sourceMemCache, key, { data: payload, expiresAt: Date.now() + NXSHA_SOURCE_TTL });
     await setAsync(key, payload, NXSHA_SOURCE_TTL);
     return payload;
   });
+}
+
+const LANG_PRIORITY = {
+  hin: 0,
+  eng: 1,
+  jpn: 2,
+  tam: 3,
+  tel: 4,
+  kan: 5,
+  mal: 6,
+  ben: 7,
+  mar: 8,
+  kor: 9,
+  fra: 10,
+  spa: 11,
+  multi: 90,
+};
+
+function langPriorityScore(code) {
+  return LANG_PRIORITY[String(code || "").toLowerCase()] ?? 50;
 }
 
 function buildAvailableLanguages(items) {
@@ -405,9 +437,8 @@ function buildAvailableLanguages(items) {
     const label = LANGUAGE_INFO[item.languageCode]?.label || item.language || item.languageCode.toUpperCase();
     list.push({ code: item.languageCode, label, name: label });
   }
-  // Prefer Hindi first, then Japanese, Tamil, Telugu, English
-  const order = { hin: 0, jpn: 1, tam: 2, tel: 3, eng: 4 };
-  list.sort((a, b) => (order[a.code] ?? 99) - (order[b.code] ?? 99));
+  // Always prioritize Hindi first at index 0, followed by English, Japanese, Tamil, Telugu, Kannada, Malayalam, etc.
+  list.sort((a, b) => langPriorityScore(a.code) - langPriorityScore(b.code));
   return list;
 }
 
@@ -421,7 +452,7 @@ function pickDefaultLangCode(availableLanguages, requestedLang = "", audio = "su
   if (audio === "dub") {
     return (availableLanguages.find((l) => l.code === "eng") ?? availableLanguages.find((l) => l.code === "jpn") ?? availableLanguages[0])?.code ?? null;
   }
-  return (availableLanguages.find((l) => l.code === "jpn") ?? availableLanguages.find((l) => l.code === "eng") ?? availableLanguages[0])?.code ?? null;
+  return (availableLanguages.find((l) => l.code === "eng") ?? availableLanguages.find((l) => l.code === "jpn") ?? availableLanguages[0])?.code ?? null;
 }
 
 function parseWatchToken(rawToken, queryEp = "") {
@@ -563,7 +594,7 @@ async function handleWatch(request, rawId, rawAudio, rawEpToken) {
   const qSeason = (reqUrl.searchParams.get("season") || "").trim();
   const qEp = (reqUrl.searchParams.get("ep") || reqUrl.searchParams.get("episode") || "").trim();
   const qType = (reqUrl.searchParams.get("type") || "").trim();
-  const requestedLang = (reqUrl.searchParams.get("lang") || "").trim();
+  const requestedLang = (reqUrl.searchParams.get("lang") || "hin").trim();
 
   const target = await resolveDirectTarget(rawId, {
     tmdbId: qTmdbId,
@@ -589,11 +620,12 @@ async function handleWatch(request, rawId, rawAudio, rawEpToken) {
     ?? availableLanguages[0]
     ?? { code: "hin", label: "Hindi", name: "Hindi" };
 
-  // Build stream entries with proxied HLS URLs and pick the best active stream
+  // Build stream entries with proxied HLS URLs and always prioritize Hindi (then defaultLanguage & secondary order)
   const enriched = items
     .map((item) => {
+      const targetTrackLang = item.languageCode && item.languageCode !== "multi" ? item.languageCode : defaultLanguage;
       const proxiedUrl = item.type === "hls"
-        ? buildHlsProxyUrl(origin, item.url, item.referer)
+        ? buildHlsProxyUrl(origin, item.url, item.referer, "", targetTrackLang)
         : item.url;
       return {
         ...item,
@@ -605,10 +637,12 @@ async function handleWatch(request, rawId, rawAudio, rawEpToken) {
       const bHls = b.type === "hls" ? 1 : 0;
       const aDef = a.languageCode === defaultLanguage ? 1 : 0;
       const bDef = b.languageCode === defaultLanguage ? 1 : 0;
-      return (bHls - aHls) || (bDef - aDef) || (b.serverScore - a.serverScore) || (b.qualityScore - a.qualityScore);
+      const aLangRank = langPriorityScore(a.languageCode);
+      const bLangRank = langPriorityScore(b.languageCode);
+      return (bHls - aHls) || (bDef - aDef) || (aLangRank - bLangRank) || (b.serverScore - a.serverScore) || (b.qualityScore - a.qualityScore);
     });
 
-  // Build streamsByLanguage mapping each language code -> top proxied HLS (or fallback MP4) stream URL
+  // Build streamsByLanguage mapping each language code (ordered with Hindi first) -> top proxied stream URL
   const streamsByLanguage = {};
   for (const langObj of availableLanguages) {
     const bestForLang = enriched.find((x) => x.languageCode === langObj.code && x.type === "hls")
@@ -619,6 +653,7 @@ async function handleWatch(request, rawId, rawAudio, rawEpToken) {
   }
 
   const activeItem = enriched.find((x) => x.type === "hls" && x.languageCode === defaultLanguage)
+    ?? enriched.find((x) => x.type === "hls" && x.languageCode === "hin")
     ?? enriched.find((x) => x.type === "hls")
     ?? enriched[0];
 
@@ -628,6 +663,7 @@ async function handleWatch(request, rawId, rawAudio, rawEpToken) {
 
   const streams = enriched.map((item) => {
     const isCurrentActive = item === activeItem;
+    const streamLang = item.languageCode || defaultLanguage || null;
     return {
       url: item.proxiedUrl,
       proxiedUrl: item.proxiedUrl,
@@ -637,15 +673,17 @@ async function handleWatch(request, rawId, rawAudio, rawEpToken) {
       server: 3,
       serverName: item.server,
       audio,
-      lang: item.languageCode || defaultLanguage || null,
+      lang: streamLang,
+      selectedLanguage: defaultLanguage,
+      isDefaultAudio: isCurrentActive,
       quality: item.quality,
       referer: item.referer,
       isM3U8: item.type === "hls",
-      priority: item === activeItem ? 5 : (item.type === "hls" ? 4 : 3),
+      priority: isCurrentActive ? 5 : (item.type === "hls" ? 4 : 3),
       isActive: isCurrentActive,
       ...(item.language ? { language: item.language, languageCode: item.languageCode } : {}),
       ...(isCurrentActive
-        ? { defaultLanguage, defaultLanguageInfo, availableLanguages, streamsByLanguage }
+        ? { defaultLanguage, selectedLanguage: defaultLanguage, defaultLanguageInfo, availableLanguages, streamsByLanguage }
         : { availableLanguages }),
     };
   });
@@ -661,6 +699,8 @@ async function handleWatch(request, rawId, rawAudio, rawEpToken) {
     providerEpisode: target.episode,
     audio,
     ...(target.title ? { title: target.title } : {}),
+    url: activeItem?.proxiedUrl || "",
+    isM3U8: activeItem?.type === "hls",
     tmdb: {
       id: target.tmdbId ? Number(target.tmdbId) : null,
       ...(target.imdbId ? { imdbId: target.imdbId } : {}),
@@ -668,6 +708,7 @@ async function handleWatch(request, rawId, rawAudio, rawEpToken) {
       season: target.season,
       episode: target.episode,
     },
+    selectedLanguage: defaultLanguage,
     defaultLanguage,
     defaultLanguageInfo,
     availableLanguages,
@@ -712,7 +753,7 @@ async function handleStream(request, rawId, rawAudio, rawEpToken) {
     const hlsItems = items.filter((x) => x.type === "hls");
     const chosen = hlsItems.find((x) => x.languageCode === defaultLang) ?? hlsItems[0];
     if (!chosen) return null;
-    return buildHlsProxyUrl(origin, chosen.url, chosen.referer);
+    return buildHlsProxyUrl(origin, chosen.url, chosen.referer, "", defaultLang);
   });
 
   if (!proxyTarget) {

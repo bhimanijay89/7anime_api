@@ -274,15 +274,26 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
     prewarmHlsProxyUrl(active.url);
   }
 
-  const normalizedLangs = (watchData.availableLanguages ?? []).map((l) => ({
-    code: l.code,
-    label: l.label || l.name || MERGED_LANG_LABELS[l.code] || l.code?.toUpperCase(),
-    name: l.name || l.label || MERGED_LANG_LABELS[l.code] || l.code?.toUpperCase(),
-  }));
+  const normalizedLangs = (watchData.availableLanguages ?? [])
+    .map((l) => ({
+      code: l.code,
+      label: l.label || l.name || MERGED_LANG_LABELS[l.code] || l.code?.toUpperCase(),
+      name: l.name || l.label || MERGED_LANG_LABELS[l.code] || l.code?.toUpperCase(),
+    }))
+    .sort((a, b) => {
+      const order = { hin: 0, eng: 1, jpn: 2, tam: 3, tel: 4, kan: 5, mal: 6, ben: 7, mar: 8, kor: 9, fra: 10, spa: 11 };
+      return (order[a.code] ?? 99) - (order[b.code] ?? 99);
+    });
 
   const normalizedStreamsByLang = {};
-  for (const [k, v] of Object.entries(watchData.streamsByLanguage ?? {})) {
+  for (const l of normalizedLangs) {
+    const v = watchData.streamsByLanguage?.[l.code];
     if (typeof v === "string" && v) {
+      normalizedStreamsByLang[l.code] = v.startsWith("/") ? `${origin}${v}` : v;
+    }
+  }
+  for (const [k, v] of Object.entries(watchData.streamsByLanguage ?? {})) {
+    if (typeof v === "string" && v && !normalizedStreamsByLang[k]) {
       normalizedStreamsByLang[k] = v.startsWith("/") ? `${origin}${v}` : v;
     }
   }
@@ -297,6 +308,7 @@ async function trySingleProvider(provider, anilistId, epNum, category, origin, m
     allStreams: streams,
     subtitles: watchData.subtitles ?? active.subtitles ?? [],
     downloads: watchData.downloads ?? [],
+    selectedLanguage: watchData.selectedLanguage ?? watchData.defaultLanguage ?? null,
     defaultLanguage: watchData.defaultLanguage ?? null,
     defaultLanguageInfo: watchData.defaultLanguageInfo ?? null,
     availableLanguages: normalizedLangs,
@@ -398,6 +410,7 @@ export async function resolveAutoStream(request, params = {}) {
           ...(server3.tmdb ? { tmdb: server3.tmdb } : {}),
           url: server3.stream.url,
           isM3U8: server3.stream.isM3U8,
+          selectedLanguage: server3.selectedLanguage || server3.defaultLanguage || lang || "hin",
           defaultLanguage: server3.defaultLanguage || lang || "hin",
           defaultLanguageInfo: server3.defaultLanguageInfo || null,
           availableLanguages: server3.availableLanguages || [],

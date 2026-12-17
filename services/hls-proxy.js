@@ -86,7 +86,7 @@ export function normalizeTargetUrl(rawUrl) {
   }
 }
 
-export function buildHlsProxyUrl(origin, targetUrl, referer = "", ua = "") {
+export function buildHlsProxyUrl(origin, targetUrl, referer = "", ua = "", lang = "") {
   const normalizedTarget = normalizeTargetUrl(targetUrl);
   if (!normalizedTarget) return "";
   const url = new URL("/proxy/hls", origin);
@@ -94,12 +94,51 @@ export function buildHlsProxyUrl(origin, targetUrl, referer = "", ua = "") {
   const normRef = normalizeTargetUrl(referer);
   if (normRef) url.searchParams.set("ref", normRef);
   if (ua) url.searchParams.set("ua", ua);
+  if (lang) url.searchParams.set("lang", String(lang).trim().toLowerCase());
   return url.href;
 }
 
-function rewritePlaylist(text, parentUrl, requestOrigin, referer, ua) {
+const HLS_LANG_REGEX = {
+  hin: /\b(?:hin|hi|hindi)\b/i,
+  eng: /\b(?:eng|en|english)\b/i,
+  jpn: /\b(?:jpn|ja|jp|japanese|original)\b/i,
+  tam: /\b(?:tam|ta|tamil)\b/i,
+  tel: /\b(?:tel|te|telugu)\b/i,
+  kan: /\b(?:kan|kn|kannada)\b/i,
+  mal: /\b(?:mal|ml|malayalam)\b/i,
+  ben: /\b(?:ben|bn|bengali|bangla)\b/i,
+  mar: /\b(?:mar|mr|marathi)\b/i,
+};
+
+function matchesAudioTagLang(line, langCode) {
+  const code = String(langCode || "").trim().toLowerCase();
+  if (!code) return false;
+  const re = HLS_LANG_REGEX[code] || new RegExp(`\\b${code.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i");
+  const langAttr = line.match(/\bLANGUAGE="([^"]*)"/i)?.[1] || "";
+  const nameAttr = line.match(/\bNAME="([^"]*)"/i)?.[1] || "";
+  return re.test(langAttr) || re.test(nameAttr);
+}
+
+function setAudioLineDefault(line, isDefault) {
+  const flag = isDefault ? "YES" : "NO";
+  let updated = /\bDEFAULT=(?:YES|NO)\b/i.test(line)
+    ? line.replace(/\bDEFAULT=(?:YES|NO)\b/i, `DEFAULT=${flag}`)
+    : `${line},DEFAULT=${flag}`;
+  if (isDefault) {
+    updated = /\bAUTOSELECT=(?:YES|NO)\b/i.test(updated)
+      ? updated.replace(/\bAUTOSELECT=(?:YES|NO)\b/i, "AUTOSELECT=YES")
+      : `${updated},AUTOSELECT=YES`;
+  }
+  return updated;
+}
+
+function rewritePlaylist(text, parentUrl, requestOrigin, referer, ua, preferredLang = "") {
   let seenHeader = false;
   const out = [];
+  const rawLines = text.split(/\r?\n/);
+  const hasMatchingAudio = preferredLang
+    && rawLines.some((l) => /^#EXT-X-MEDIA:/i.test(l.trim()) && /\bTYPE=AUDIO\b/i.test(l) && matchesAudioTagLang(l, preferredLang));
+  let matchedDefaultSet = false;
 
   const proxyUri = (rawUri) => {
     try {
@@ -116,7 +155,7 @@ function rewritePlaylist(text, parentUrl, requestOrigin, referer, ua) {
     }
   };
 
-  for (const rawLine of text.split(/\r?\n/)) {
+  for (const rawLine of rawLines) {
     const line = rawLine.trim();
     if (/^#EXTM3U$/i.test(line)) {
       if (seenHeader) continue;
@@ -129,7 +168,13 @@ function rewritePlaylist(text, parentUrl, requestOrigin, referer, ua) {
       continue;
     }
     if (line.startsWith("#")) {
-      out.push(rawLine.replace(/URI="([^"]+)"/gi, (_, uri) => `URI="${proxyUri(uri)}"`));
+      let processed = rawLine;
+      if (hasMatchingAudio && /^#EXT-X-MEDIA:/i.test(line) && /\bTYPE=AUDIO\b/i.test(line)) {
+        const isMatch = !matchedDefaultSet && matchesAudioTagLang(line, preferredLang);
+        if (isMatch) matchedDefaultSet = true;
+        processed = setAudioLineDefault(processed, isMatch);
+      }
+      out.push(processed.replace(/URI="([^"]+)"/gi, (_, uri) => `URI="${proxyUri(uri)}"`));
       continue;
     }
     out.push(proxyUri(line));
@@ -201,6 +246,7 @@ export async function handleHlsProxy(request) {
   const rawRef = reqUrl.searchParams.get("ref") || reqUrl.searchParams.get("referer") || "";
   const referer = normalizeTargetUrl(rawRef) || `${target.origin}/`;
   const customUa = (reqUrl.searchParams.get("ua") || "").trim();
+  const preferredLang = (reqUrl.searchParams.get("lang") || "").trim().toLowerCase();
   const userAgent = customUa || DEFAULT_UA;
   const isAsCdn = /^as-cdn\d*\.[a-z0-9-]+$/i.test(target.hostname);
   const isNitrox = /itsnitrox\.tech/i.test(target.hostname);
@@ -236,7 +282,7 @@ export async function handleHlsProxy(request) {
   const range = request.headers.get("range");
   if (range && !dropRef) headers.Range = range;
 
-  const manifestCacheKey = `${publicOrigin}:${target.href}:${referer}:${customUa}`;
+  const manifestCacheKey = `${publicOrigin}:${target.href}:${referer}:${customUa}:${preferredLang}`;
   if (request.method === "GET" && !range) {
     const cached = manifestCache.get(manifestCacheKey);
     if (cached && cached.expiresAt > Date.now()) {
@@ -317,7 +363,7 @@ export async function handleHlsProxy(request) {
           chunks.push(Buffer.from(next.value));
         }
         const fullText = Buffer.concat(chunks).toString("utf8").replace(/^\uFEFF/, "").trimStart();
-        const rewritten = rewritePlaylist(fullText, upstream.url || target.href, publicOrigin, referer, customUa);
+        const rewritten = rewritePlaylist(fullText, upstream.url || target.href, publicOrigin, referer, customUa, preferredLang);
         return { isManifest: true, body: rewritten };
       }
 
@@ -366,7 +412,7 @@ export async function handleHlsProxy(request) {
     const looksLikeM3u8 = text.startsWith("#EXTM3U");
 
     if (looksLikeM3u8) {
-      const rewritten = rewritePlaylist(text, upstream.url || target.href, publicOrigin, referer, customUa);
+      const rewritten = rewritePlaylist(text, upstream.url || target.href, publicOrigin, referer, customUa, preferredLang);
       if (request.method === "GET" && !range) {
         setBoundedManifest(manifestCacheKey, { body: rewritten, expiresAt: Date.now() + MANIFEST_TTL_MS });
       }
