@@ -79,11 +79,10 @@ function resolveRustDownloader() {
 }
 
 export const RUST_DL_PATH = resolveRustDownloader();
-let rustRuntimeHealthy = Boolean(RUST_DL_PATH);
 console.log(`[MediaProcessor] Rust 7anime-dl sidecar: ${RUST_DL_PATH ? `enabled (${RUST_DL_PATH})` : "not built (using Node.js pipeline fallback)"}`);
 
 async function runRustDownloader(jobSpec, signal = null) {
-  if (!RUST_DL_PATH || !rustRuntimeHealthy) throw new Error("Rust 7anime-dl sidecar unavailable");
+  if (!RUST_DL_PATH) throw new Error("Rust 7anime-dl sidecar unavailable");
   const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const jobFile = path.join(path.dirname(jobSpec.outputPath), `.job_${stamp}.json`);
   await fs.promises.writeFile(jobFile, JSON.stringify(jobSpec), "utf8");
@@ -99,12 +98,6 @@ async function runRustDownloader(jobSpec, signal = null) {
     const rssMb = parsed.rssKb ? (parsed.rssKb / 1024).toFixed(1) : "n/a";
     console.log(`[MediaProcessor] Rust 7anime-dl completed: ${parsed.segments ?? "?"} segments, ${parsed.bytes ?? "?"} bytes, peakRSS=${rssMb}MB, elapsed=${parsed.elapsedMs ?? "?"}ms`);
     return parsed;
-  } catch (err) {
-    if (err.signal === "SIGSEGV" || err.signal === "SIGILL" || err.signal === "SIGABRT" || err.code === "ENOENT" || err.code === "EACCES" || err.code === 139) {
-      rustRuntimeHealthy = false;
-      console.warn(`[MediaProcessor] Rust sidecar marked unhealthy (${err.signal || err.code}); using pure Node.js pipeline`);
-    }
-    throw err;
   } finally {
     try { fs.unlinkSync(jobFile); } catch {}
   }
@@ -756,7 +749,7 @@ export async function downloadHlsToMp4(streamUrl, options = {}, outputPath) {
 
   try {
     let rustSucceeded = false;
-    if (RUST_DL_PATH && rustRuntimeHealthy) {
+    if (RUST_DL_PATH) {
       try {
         const vUnwrapped = unwrapDirectCdnTarget(mediaUrl, headers);
         const aUnwrapped = audioUrl ? unwrapDirectCdnTarget(audioUrl, headers) : null;
@@ -885,7 +878,7 @@ export async function downloadDirectMp4(streamUrl, options = {}, outputPath) {
   const tempPath = outputPath.replace(/\.mp4$/i, "") + `.tmp_${Date.now()}.mp4`;
 
   try {
-    if (RUST_DL_PATH && rustRuntimeHealthy) {
+    if (RUST_DL_PATH) {
       try {
         await runRustDownloader({
           mode: "direct",

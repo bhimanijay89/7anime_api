@@ -20,24 +20,14 @@ export function initHttpKeepAlive() {
   dispatcherPromise = import("undici")
     .then(({ Agent, setGlobalDispatcher }) => {
       const agent = new Agent({
-        connections: 64,
+        connections: 128,
         pipelining: 1,
         keepAliveTimeout: 30_000,
         keepAliveMaxTimeout: 60_000,
-        connect: { timeout: 5_000 },
-        headersTimeout: 25_000,
-        bodyTimeout: 60_000,
+        connect: { timeout: 7_000 },
+        headersTimeout: 30_000,
+        bodyTimeout: 30_000,
       });
-      const fastAgent = new Agent({
-        connections: 64,
-        pipelining: 1,
-        keepAliveTimeout: 30_000,
-        keepAliveMaxTimeout: 60_000,
-        connect: { timeout: 4_500 },
-        headersTimeout: 8_000,
-        bodyTimeout: 15_000,
-      });
-      globalThis.__sevenFastHttpAgent = fastAgent;
       setGlobalDispatcher(agent);
       return true;
     })
@@ -184,47 +174,4 @@ export function getPublicBaseUrl(req, fallbackPort = 4000) {
   }
 
   return `${proto}://${host}`;
-}
-
-export function getFastDispatcher() {
-  initHttpKeepAlive();
-  return globalThis.__sevenFastHttpAgent || null;
-}
-
-/**
- * Fast fail fetch wrapper using the shared persistent keep-alive fast dispatcher
- * (headersTimeout: 8s, connections: 64) and AbortSignal.timeout composition.
- */
-export async function fetchFast(url, options = {}, timeoutMs = 8_000) {
-  const dispatcher = getFastDispatcher();
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const signal = options.signal
-    ? AbortSignal.any([options.signal, timeoutSignal])
-    : timeoutSignal;
-
-  return fetch(url, {
-    ...options,
-    signal,
-    ...(dispatcher && !options.dispatcher ? { dispatcher } : {}),
-  });
-}
-
-/**
- * Singleflight coalescing that tells callers whether they joined an existing in-flight promise.
- */
-export async function singleflightWithStatus(map, key, fn) {
-  if (map.has(key)) {
-    const value = await map.get(key);
-    return { value, coalesced: true };
-  }
-  const promise = (async () => {
-    try {
-      return await fn();
-    } finally {
-      map.delete(key);
-    }
-  })();
-  map.set(key, promise);
-  const value = await promise;
-  return { value, coalesced: false };
 }

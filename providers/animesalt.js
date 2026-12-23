@@ -24,7 +24,7 @@ export const ANIMESALT_STATIC_TTL = 4 * 24 * 60 * 60 * 1000;
 const SOURCE_TTL = 60_000;
 const PAGE_TTL = 30_000;
 const SEARCH_TTL = 120_000;
-const FAST_HTTP_TIMEOUT_MS = 9000;
+const FAST_HTTP_TIMEOUT_MS = 4500;
 
 const searchCache = new Map();
 const searchInflight = new Map();
@@ -874,11 +874,9 @@ async function resolveRavokSource(slug, preloadedPage = null) {
   return dedupeInflight(sourceInflight, slug, async () => {
     const page = preloadedPage ?? await episodePage(slug);
     const frames = parseServerFrames(page.html);
-    const ravokFrames = frames.filter((item) => /ravok/i.test(new URL(item.url).hostname));
     const candidateFrames = [
-      ...ravokFrames,
+      ...frames.filter((item) => /ravok/i.test(new URL(item.url).hostname)),
       ...frames.filter((item) => !/ravok/i.test(new URL(item.url).hostname) && !/player\.php/i.test(item.url)),
-      ...ravokFrames.slice(0, 1),
     ];
     if (!candidateFrames.length) throw new Error("AnimeSalt episode has no playable HLS server");
 
@@ -988,7 +986,7 @@ function mediaResponse(body, status = 200, headers = {}) {
       "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
       "Access-Control-Allow-Headers": "Range, Origin, Accept",
       "Access-Control-Expose-Headers": "Content-Length, Content-Range, Content-Type, Accept-Ranges",
-      "Cache-Control": status >= 400 ? "no-store, no-cache, must-revalidate" : "no-store",
+      "Cache-Control": status >= 400 ? "no-store, no-cache, must-revalidate" : "private, max-age=30",
       ...headers,
     },
   });
@@ -1131,19 +1129,14 @@ async function handleStream(request, rawSlug, rawAudio) {
       const looksLikeTs = isTransportStream(raw)
         || raw[0] === 0x47
         || (isObfuscatedSegment && raw.length > 0 && !txt.startsWith("<") && !txt.startsWith("{"));
-      const upAcceptRanges = up.headers.get("accept-ranges") || "";
       const responseHeaders = {
         "Content-Type": looksLikeTs
           ? "video/mp2t"
           : /\.aac(?:$|\?)/i.test(upstreamUrl)
             ? "audio/aac"
             : upstreamType ?? "application/octet-stream",
-        "Accept-Ranges": upAcceptRanges && upAcceptRanges !== "none" ? upAcceptRanges : "bytes",
-        "Cache-Control": (looksLikeTs || isObfuscatedSegment || /\.(?:ts|m4s|aac)(?:$|\?)/i.test(upstreamUrl))
-          ? "public, max-age=86400, immutable"
-          : "private, max-age=60",
       };
-      for (const name of ["content-range", "content-length", "etag", "last-modified"]) {
+      for (const name of ["content-range", "accept-ranges", "etag", "last-modified"]) {
         const value = up.headers.get(name);
         if (value) responseHeaders[name] = value;
       }
@@ -1153,91 +1146,19 @@ async function handleStream(request, rawSlug, rawAudio) {
     const upstream = await fetchWithRetry(upstreamUrl, {
       method: request.method === "HEAD" ? "HEAD" : "GET",
       headers,
-    }, resourceParam ? 25_000 : 6000, 1);
+    }, 6000, 1);
     if (!upstream.ok) {
       return json({ success: false, error: `AnimeSalt media request failed (HTTP ${upstream.status})` }, upstream.status >= 400 ? upstream.status : 502);
     }
 
     const isObfuscatedSegment = isObfuscatedMediaCdnUrl(targetObj);
     if (request.method === "HEAD") {
-      const isHeadManifest = upstreamUrl.toLowerCase().includes(".m3u8");
-      const headType = isHeadManifest
+      const headType = upstreamUrl.toLowerCase().includes(".m3u8")
         ? "application/vnd.apple.mpegurl; charset=utf-8"
         : isObfuscatedSegment
           ? "video/mp2t"
           : upstream.headers.get("content-type") ?? "application/octet-stream";
-      const upAcceptRanges = upstream.headers.get("accept-ranges") || "";
-      const headHeaders = {
-        "Content-Type": headType,
-        "Cache-Control": isHeadManifest ? "no-store" : "public, max-age=86400, immutable",
-        ...(!isHeadManifest ? { "Accept-Ranges": upAcceptRanges && upAcceptRanges !== "none" ? upAcceptRanges : "bytes" } : {}),
-      };
-      const cl = upstream.headers.get("content-length");
-      if (cl && !isHeadManifest) headHeaders["Content-Length"] = cl;
-      return mediaResponse(null, upstream.status, headHeaders);
-    }
-
-    if (resourceParam && !upstreamUrl.toLowerCase().includes(".m3u8") && upstream.body && typeof upstream.body.getReader === "function") {
-      const reader = upstream.body.getReader();
-      const firstRead = await reader.read();
-      const firstBuf = firstRead.done || !firstRead.value ? Buffer.alloc(0) : Buffer.from(firstRead.value);
-      const firstText = firstBuf.subarray(0, 512).toString("utf8").replace(/^\uFEFF/, "").trimStart();
-
-      if (firstText.startsWith("#EXTM3U")) {
-        const chunks = [firstBuf];
-        while (true) {
-          const next = await reader.read();
-          if (next.done || !next.value) break;
-          chunks.push(Buffer.from(next.value));
-        }
-        const fullText = Buffer.concat(chunks).toString("utf8").replace(/^\uFEFF/, "").trimStart();
-        const rewritten = rewriteManifest(fullText, source, upstreamUrl, publicBase, slug, audio, selectedCode);
-        setBounded(manifestCache, manifestCacheKey, { body: rewritten, expiresAt: Date.now() + MANIFEST_CACHE_TTL });
-        return mediaResponse(rewritten, 200, { "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8" });
-      }
-
-      const upstreamType = upstream.headers.get("content-type");
-      const looksLikeTs = isTransportStream(firstBuf)
-        || firstBuf[0] === 0x47
-        || (isObfuscatedSegment && firstBuf.length > 0 && !firstText.startsWith("<") && !firstText.startsWith("{"));
-      const upAcceptRanges = upstream.headers.get("accept-ranges") || "";
-      const responseHeaders = {
-        "Content-Type": looksLikeTs
-          ? "video/mp2t"
-          : /\.aac(?:$|\?)/i.test(upstreamUrl)
-            ? "audio/aac"
-            : upstreamType ?? "application/octet-stream",
-        "Accept-Ranges": upAcceptRanges && upAcceptRanges !== "none" ? upAcceptRanges : "bytes",
-        "Cache-Control": (looksLikeTs || isObfuscatedSegment || /\.(?:ts|m4s|aac)(?:$|\?)/i.test(upstreamUrl))
-          ? "public, max-age=86400, immutable"
-          : "private, max-age=60",
-      };
-      for (const name of ["content-range", "etag", "last-modified", "content-length"]) {
-        const value = upstream.headers.get(name);
-        if (value) responseHeaders[name] = value;
-      }
-
-      const bodyStream = new ReadableStream({
-        start(controller) {
-          if (firstBuf.length > 0) controller.enqueue(firstBuf);
-        },
-        async pull(controller) {
-          try {
-            const { value, done } = await reader.read();
-            if (done || !value) {
-              controller.close();
-              return;
-            }
-            controller.enqueue(value);
-          } catch (err) {
-            controller.error(err);
-          }
-        },
-        cancel() {
-          return reader.cancel().catch(() => {});
-        },
-      });
-      return mediaResponse(bodyStream, upstream.status, responseHeaders);
+      return mediaResponse(null, upstream.status, { "Content-Type": headType });
     }
 
     const raw = Buffer.from(await upstream.arrayBuffer());
@@ -1258,9 +1179,6 @@ async function handleStream(request, rawSlug, rawAudio) {
         : /\.aac(?:$|\?)/i.test(upstreamUrl)
           ? "audio/aac"
           : upstreamType ?? "application/octet-stream",
-      "Cache-Control": (looksLikeTs || isObfuscatedSegment || /\.(?:ts|m4s|aac)(?:$|\?)/i.test(upstreamUrl))
-        ? "public, max-age=86400, immutable"
-        : "private, max-age=60",
     };
     for (const name of ["content-range", "accept-ranges", "etag", "last-modified"]) {
       const value = upstream.headers.get(name);
@@ -1514,8 +1432,7 @@ async function handleWatch(request, anilistId, audio, slugOrNumber) {
     streams.push({
       url: streamUrl(publicBase, slug, audio, norm.code),
       type: "hls",
-      isM3U8: true,
-      server: ravok?.serverName || "MyStream",
+      server: ravok?.serverName || "Ravok",
       referer: `${publicBase}/`,
       priority: 5,
       isActive: isCurrentActive,
@@ -1529,14 +1446,10 @@ async function handleWatch(request, anilistId, audio, slugOrNumber) {
   if (streams.length === 0) {
     const mirrorStreams = await tryExtractSecondaryMirrors(frames, page.url, audio, defaultLanguage);
     for (const ms of mirrorStreams) {
-      if (ms.type === "embed") continue;
-      const isHls = ms.type === "hls" || /\.m3u8(?:$|\?)/i.test(ms.url || "");
-      if (!isHls) continue;
       const isFirst = streams.length === 0;
       streams.push({
         url: ms.url,
-        type: "hls",
-        isM3U8: true,
+        type: ms.type || "hls",
         server: ms.server,
         referer: ms.referer,
         subtitles: ms.subtitles ?? [],
@@ -1548,16 +1461,15 @@ async function handleWatch(request, anilistId, audio, slugOrNumber) {
     }
   }
 
-  // Keep embed iframes strictly out of `streams` so primary playback always receives direct HLS (.m3u8)
-  const embeds = [];
   const ravokFrame = frames.find((frame) => /ravok/i.test(new URL(frame.url).hostname));
   if (ravokFrame && ravokTracks.length) {
-    embeds.push({
+    streams.push({
       url: ravokFrame.url,
       type: "embed",
-      server: ravokFrame.server || "Ravok",
+      server: "Ravok",
       referer: page.url,
-      priority: 2,
+      priority: 4,
+      isActive: streams.length === 0,
       ...(defaultLanguageInfo ? { language: defaultLanguageInfo.name, languageCode: defaultLanguageInfo.code } : {}),
       availableLanguages,
     });
@@ -1567,43 +1479,34 @@ async function handleWatch(request, anilistId, audio, slugOrNumber) {
     if (frame === ravokFrame) continue;
     const variants = frame.languages;
     if (variants.length) {
+      const preferred = variants.find((item) => normalizeLanguageCode(item.language) === defaultLanguage)
+        ?? variants.find((item) => normalizeLanguageCode(item.language) === "hin")
+        ?? variants[0];
       for (const variant of variants) {
         const norm = normalizeLanguageEntry("", variant.language);
-        embeds.push({
+        streams.push({
           url: variant.url,
           type: "embed",
           server: frame.server,
           referer: page.url,
-          priority: 1,
+          priority: 3,
+          isActive: !streams.some((s) => s.isActive) && variant === preferred,
           language: norm.name,
           languageCode: norm.code,
           availableLanguages,
         });
       }
     } else {
-      embeds.push({
+      streams.push({
         url: frame.url,
         type: "embed",
         server: frame.server,
         referer: page.url,
-        priority: 1,
+        priority: 3,
+        isActive: !streams.some((s) => s.isActive),
       });
     }
   }
-
-  if (streams.length === 0) {
-    return json({
-      anilistId: Number(anilistId),
-      episode: Number(episode.number),
-      providerEpisode: episode.number,
-      audio,
-      error: `AnimeSalt returned no direct HLS (.m3u8) streams for AniList ${anilistId} ep ${episode.number}`,
-      embeds,
-    }, 404);
-  }
-
-  streams.sort((a, b) => Number(Boolean(b.isActive)) - Number(Boolean(a.isActive)) || (b.priority - a.priority));
-  const primaryHls = streams.find((s) => s.isActive) ?? streams[0];
 
   // Pre-warm rewritten master manifest (plus default variant in background) so player avoids cold latency
   if (ravok?.manifest && defaultLanguage) {
@@ -1626,7 +1529,7 @@ async function handleWatch(request, anilistId, audio, slugOrNumber) {
               const headers = isAsCdn
                 ? { "User-Agent": UA, Accept: "*/*", Origin: embedOrigin }
                 : { "User-Agent": UA, Accept: "*/*", Referer: ravok.embedUrl };
-              const up = await fetchWithRetry(variantTarget.href, { method: "GET", headers }, 9000, 0);
+              const up = await fetchWithRetry(variantTarget.href, { method: "GET", headers }, 6000, 0);
               if (!up.ok) return { errorStatus: up.status };
               const txt = (await up.text()).replace(/^\uFEFF/, "").trimStart();
               if (!txt.startsWith("#EXTM3U")) return { isManifest: false };
@@ -1647,14 +1550,11 @@ async function handleWatch(request, anilistId, audio, slugOrNumber) {
     episode: Number(episode.number),
     providerEpisode: episode.number,
     audio,
-    url: primaryHls?.url || "",
-    isM3U8: true,
     defaultLanguage,
     defaultLanguageInfo,
     availableLanguages,
     streamsByLanguage,
     streams,
-    embeds,
   });
 }
 

@@ -8,11 +8,10 @@ import {
   titleMarkersConflict,
 } from "../core/new-provider-utils.js";
 import { delAsync, getAsync, isFresh, setAsync, SHOW_IDENTITY_TTL } from "../core/smartcache.js";
-import { dedupeInflight, getPublicBaseUrl, withTimeout } from "../core/http.js";
+import { dedupeInflight, getPublicBaseUrl } from "../core/http.js";
 import { wreqFetch } from "../core/wreq.js";
 
 const SITE = "https://pahenime.com";
-const PAHENIME_CATALOG_TIMEOUT_MS = 9000;
 const sourceCache = new Map();
 const sourceInflight = new Map();
 const seriesMemCache = new Map();
@@ -21,10 +20,9 @@ const SOURCE_TTL = 2 * 60_000;
 const SERIES_MEM_TTL = 24 * 60 * 60_000;
 
 async function fetchJson(url, referer = `${SITE}/`, init = {}) {
-  const { headers: extraHeaders = {}, timeoutMs = PAHENIME_CATALOG_TIMEOUT_MS, ...requestOptions } = init;
+  const { headers: extraHeaders = {}, ...requestOptions } = init;
   const response = await wreqFetch(url, {
     session: "pahenime",
-    timeoutMs,
     ...requestOptions,
     headers: {
       Accept: "application/json",
@@ -551,11 +549,7 @@ function buildProxiedStream(request, episode, source) {
 export async function getEpisodes(anilistId, ctx = {}) {
   const media = ctx.media ?? await getMedia(anilistId);
   if (!media) throw new Error(`Could not resolve AniList ID ${anilistId}`);
-  const result = await withTimeout(
-    () => findExactSeries(anilistId, media, ctx.anizip),
-    PAHENIME_CATALOG_TIMEOUT_MS,
-    "Pahenime catalog lookup"
-  );
+  const result = await findExactSeries(anilistId, media, ctx.anizip);
   return {
     meta: {
       id: result.uuid,

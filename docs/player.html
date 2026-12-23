@@ -240,32 +240,6 @@
       border-color: var(--accent);
       color: var(--accent);
     }
-    .row-lang-pills {
-      display: flex;
-      gap: 4px;
-      flex-wrap: wrap;
-      margin-top: 6px;
-    }
-    .row-lang-pill {
-      background: rgba(255,255,255,0.06);
-      border: 1px solid var(--border);
-      color: var(--muted);
-      padding: 2px 7px;
-      border-radius: 12px;
-      font-size: 11px;
-      cursor: pointer;
-      transition: all 0.15s;
-    }
-    .row-lang-pill:hover {
-      border-color: var(--accent);
-      color: var(--text);
-    }
-    .row-lang-pill.active {
-      border-color: var(--accent);
-      color: var(--accent);
-      background: rgba(129,140,248,0.2);
-      font-weight: 700;
-    }
 
     /* Manual Play Input */
     .manual-row {
@@ -567,8 +541,8 @@
     <div id="serverSwitchBar" style="padding: 10px 18px; border-top: 1px solid var(--border); background: rgba(255,255,255,0.015); display: none; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;">
       <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
         <button class="preset-btn" id="btnServer1" onclick="switchToServer(1)">⚡ Server 1 (Auto Waterfall)</button>
-        <button class="preset-btn" id="btnServer2Salt" onclick="switchToServer(2)">🌐 Server 2: AnimeSalt</button>
-        <button class="preset-btn" id="btnServer3Nxsha" disabled title="Server 3 (Nxsha) is temporarily disabled" style="opacity:0.45; cursor:not-allowed;" onclick="switchToServer(3)">🚫 Server 3: Nxsha (Temporarily Disabled)</button>
+        <button class="preset-btn" id="btnServer2Salt" onclick="switchToServer2Provider('animesalt')">🌐 Server 2: AnimeSalt</button>
+        <button class="preset-btn" id="btnServer2Nxsha" onclick="switchToServer2Provider('nxsha')">🇮🇳 Server 2: Nxsha</button>
         <span id="watchdogStatus" style="font-size:12px; color:var(--muted);"></span>
       </div>
       <div id="langPillsBar" style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;"></div>
@@ -580,35 +554,23 @@
     <div>
       <label>Quick Presets</label>
       <div class="preset-pills" style="margin-top:6px;">
-        <button class="preset-btn" onclick="selectPreset(151807, 'Solo Leveling', '127532', 'tt21209876', 1)">Solo Leveling (151807)</button>
-        <button class="preset-btn" onclick="selectPreset(21, 'One Piece', '37854', 'tt0388629', 1)">One Piece (21)</button>
-        <button class="preset-btn" onclick="selectPreset(20, 'Naruto', '46260', 'tt0409591', 1)">Naruto (20)</button>
-        <button class="preset-btn" onclick="selectPreset(113415, 'Jujutsu Kaisen', '95479', 'tt12343534', 1)">Jujutsu Kaisen (113415)</button>
-        <button class="preset-btn" onclick="selectPreset(101922, 'Demon Slayer', '85937', 'tt9335498', 1)">Demon Slayer (101922)</button>
-        <button class="preset-btn" onclick="selectPreset(16498, 'Attack on Titan', '1429', 'tt2560140', 1)">Attack on Titan (16498)</button>
-        <button class="preset-btn" onclick="selectPreset(114535, 'Chainsaw Man', '114410', 'tt13616990', 1)">Chainsaw Man (114535)</button>
-        <button class="preset-btn" onclick="selectPreset(1535, 'Death Note', '13916', 'tt0877057', 1)">Death Note (1535)</button>
+        <button class="preset-btn" onclick="selectPreset(151807, 'Solo Leveling')">Solo Leveling (151807)</button>
+        <button class="preset-btn" onclick="selectPreset(21, 'One Piece')">One Piece (21)</button>
+        <button class="preset-btn" onclick="selectPreset(20, 'Naruto')">Naruto (20)</button>
+        <button class="preset-btn" onclick="selectPreset(113415, 'Jujutsu Kaisen')">Jujutsu Kaisen (113415)</button>
+        <button class="preset-btn" onclick="selectPreset(101922, 'Demon Slayer')">Demon Slayer (101922)</button>
+        <button class="preset-btn" onclick="selectPreset(16498, 'Attack on Titan')">Attack on Titan (16498)</button>
+        <button class="preset-btn" onclick="selectPreset(114535, 'Chainsaw Man')">Chainsaw Man (114535)</button>
+        <button class="preset-btn" onclick="selectPreset(1535, 'Death Note')">Death Note (1535)</button>
       </div>
     </div>
 
     <div class="control-row">
-      <div class="input-group" style="max-width: 140px;">
+      <div class="input-group" style="max-width: 180px;">
         <label for="anilistId">AniList ID</label>
         <input type="number" id="anilistId" value="151807" placeholder="e.g. 151807"/>
       </div>
-      <div class="input-group" style="max-width: 130px;">
-        <label for="tmdbId">TMDB ID (Nxsha)</label>
-        <input type="number" id="tmdbId" value="127532" placeholder="e.g. 37854"/>
-      </div>
-      <div class="input-group" style="max-width: 130px;">
-        <label for="imdbId">IMDb ID (Opt)</label>
-        <input type="text" id="imdbId" value="tt21209876" placeholder="e.g. tt0388629"/>
-      </div>
-      <div class="input-group" style="max-width: 90px;">
-        <label for="seasonNum">Season</label>
-        <input type="number" id="seasonNum" value="1" min="1"/>
-      </div>
-      <div class="input-group" style="max-width: 95px;">
+      <div class="input-group" style="max-width: 120px;">
         <label for="epNum">Episode</label>
         <input type="number" id="epNum" value="1" min="1"/>
       </div>
@@ -630,10 +592,7 @@
         <span>▶ Play Server 1 (Auto)</span>
       </button>
       <button type="button" class="btn-main" style="background: linear-gradient(135deg, #0ea5e9, #6366f1);" id="scanBtn" onclick="scanAllProviders()">
-        <span>⚡ Scan 5 Providers</span>
-      </button>
-      <button type="button" class="btn-main" id="scanNxshaBtn" disabled title="Server 3 (Nxsha) is temporarily disabled" style="background: rgba(148, 163, 184, 0.2); color: var(--muted); cursor: not-allowed; box-shadow: none;" onclick="scanNxshaOnly()">
-        <span>🚫 Scan Nxsha (Temporarily Disabled)</span>
+        <span>⚡ Scan 6 Providers</span>
       </button>
       <button type="button" id="autoDownloadBtn" class="dl-btn" style="padding: 11px 18px; border-radius: 8px; font-size: 13px;" onclick="triggerAutoDownload()">
         <span>⬇️ Download Episode MP4</span>
@@ -667,7 +626,7 @@
       <tbody id="resultsBody">
         <tr>
           <td colspan="5" style="text-align:center; padding: 32px; color:var(--muted);">
-            Click <strong>"▶ Play Server 1 (Auto)"</strong> for instant sequential playback with auto failover, or <strong>"⚡ Scan 5 Providers"</strong> to inspect all sources.
+            Click <strong>"▶ Play Server 1 (Auto)"</strong> for instant sequential playback with auto failover, or <strong>"⚡ Scan 6 Providers"</strong> to inspect all sources.
           </td>
         </tr>
       </tbody>
@@ -696,10 +655,14 @@
 </div>
 
 <script>
-  const ENABLE_SERVER_3 = false;
-  const PROVIDERS = ENABLE_SERVER_3
-    ? ["anikoto", "anipm", "pahenime", "animesalt", "nxsha", "anihq"]
-    : ["anikoto", "anipm", "pahenime", "animesalt", "anihq"];
+  const PROVIDERS = [
+    "anikoto",
+    "anipm",
+    "pahenime",
+    "animesalt",
+    "nxsha",
+    "anihq"
+  ];
 
   let currentHls = null;
   let stallTimer = null;
@@ -786,19 +749,9 @@
   });
 
   const PLAYER_LANG_LABELS = {
-    hi: "Hindi", hin: "Hindi",
-    en: "English", eng: "English",
-    ja: "Japanese", jpn: "Japanese",
-    ta: "Tamil", tam: "Tamil",
-    te: "Telugu", tel: "Telugu",
-    kn: "Kannada", kan: "Kannada",
-    ml: "Malayalam", mal: "Malayalam",
-    bn: "Bengali", ben: "Bengali",
-    mr: "Marathi", mar: "Marathi",
-    ko: "Korean", kor: "Korean",
-    fr: "French", fra: "French",
-    es: "Spanish", spa: "Spanish",
-    multi: "Multi-Audio"
+    hin: "Hindi", tam: "Tamil", tel: "Telugu", mal: "Malayalam",
+    ben: "Bengali", mar: "Marathi", kan: "Kannada", eng: "English",
+    kor: "Korean", fra: "French", spa: "Spanish", multi: "Multi-Audio"
   };
 
   function getResolvedTitleForId(id) {
@@ -818,18 +771,11 @@
     return langLabel ? `${raw} - Episode ${ep} (${langLabel})` : `${raw} - Episode ${ep}`;
   }
 
-  function selectPreset(id, title, tmdbId = "", imdbId = "", season = 1) {
+  function selectPreset(id, title) {
     document.getElementById("anilistId").value = id;
-    const tmdbEl = document.getElementById("tmdbId");
-    const imdbEl = document.getElementById("imdbId");
-    const seasonEl = document.getElementById("seasonNum");
-    if (tmdbEl) tmdbEl.value = tmdbId || "";
-    if (imdbEl) imdbEl.value = imdbId || "";
-    if (seasonEl) seasonEl.value = String(season || 1);
     window.activeAnimeId = String(id);
     window.activeAnimeTitle = title;
-    const tmdbNote = tmdbId ? `, TMDB: ${tmdbId}` : "";
-    playerTitle.innerText = `Selected ${title} (ID: ${id}${tmdbNote}) — Click "Play Server 1 (Auto)" or "Scan 6 Providers"`;
+    playerTitle.innerText = `Selected ${title} (ID: ${id}) — Click "Play Server 1 (Auto)" or "Scan 6 Providers"`;
   }
 
   function getDefaultLangCode(sourceObj) {
@@ -837,7 +783,7 @@
     if (typeof sourceObj.defaultLanguage === "string" && sourceObj.defaultLanguage) return sourceObj.defaultLanguage;
     if (sourceObj.defaultLanguage?.code) return sourceObj.defaultLanguage.code;
     const langs = sourceObj.availableLanguages || [];
-    const hin = langs.find((l) => l.code === "hi" || l.code === "hin");
+    const hin = langs.find((l) => l.code === "hin");
     return (hin || langs[0])?.code || null;
   }
 
@@ -855,20 +801,21 @@
   }
 
   function selectServer2Language(code) {
-    const activeNum = autoPlayState?.activeServer === 3 ? 3 : 2;
-    const serverObj = activeNum === 3 ? autoPlayState?.server3 : autoPlayState?.server2;
-    if (!serverObj) return;
+    if (!autoPlayState?.server2) return;
     const prevTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
     const wasPlaying = !video.paused;
     autoPlayState.activeLangCode = code;
     window.activeAnimeSaltLang = code;
-    renderLanguagePills(serverObj);
+    renderLanguagePills(autoPlayState.server2);
 
-    const sProv = serverObj.provider || (activeNum === 3 ? "nxsha" : "animesalt");
-    const sLabel = activeNum === 3 ? "Server 3 (Nxsha)" : "Server 2 (AnimeSalt)";
-    const langUrl = serverObj.streamsByLanguage?.[code] || serverObj.stream?.proxiedUrl || serverObj.stream?.url || serverObj.url;
-    if (activeNum >= 2 && currentHls && Array.isArray(currentHls.audioTracks) && currentHls.audioTracks.length > 1) {
-      const idx = findHlsAudioTrackIndex(currentHls.audioTracks, code);
+    const s2Prov = autoPlayState.server2.provider || "animesalt";
+    const s2Label = s2Prov === "nxsha" ? "Nxsha" : "AnimeSalt";
+    const langUrl = autoPlayState.server2.streamsByLanguage?.[code] || autoPlayState.server2.stream?.proxiedUrl || autoPlayState.server2.stream?.url;
+    if (s2Prov === "animesalt" && autoPlayState.activeServer === 2 && currentHls && Array.isArray(currentHls.audioTracks) && currentHls.audioTracks.length) {
+      const idx = currentHls.audioTracks.findIndex(
+        (t) => String(t.lang || "").toLowerCase() === code.toLowerCase()
+          || String(t.name || "").toLowerCase().includes(code.toLowerCase())
+      );
       if (idx >= 0) {
         currentHls.audioTrack = idx;
         if (langUrl) playerStreamUrl.innerText = normalizePlayableUrl(langUrl);
@@ -877,19 +824,19 @@
       }
     }
 
-    autoPlayState.activeServer = activeNum;
-    updateServerButtonStyles(activeNum, sProv);
+    autoPlayState.activeServer = 2;
+    updateServerButtonStyles(2, s2Prov);
     if (langUrl) {
-      const targetStream = (serverObj.streams || []).find((s) => (s.proxiedUrl || s.url) === langUrl || s.languageCode === code);
+      const targetStream = (autoPlayState.server2.streams || []).find((s) => (s.proxiedUrl || s.url) === langUrl || s.languageCode === code);
       const streamType = targetStream?.type || (langUrl.includes(".mp4") && !langUrl.includes(".m3u8") ? "mp4" : "hls");
       playStream(
         langUrl,
         streamType,
-        `${sLabel} • ${code.toUpperCase()}`,
-        serverObj.subtitles || [],
+        `Server 2 (${s2Label} • ${code.toUpperCase()})`,
+        autoPlayState.server2.subtitles || [],
         { resumeTime: prevTime, autoPlay: wasPlaying || prevTime === 0 }
       );
-      watchdogStatus.innerText = `Playing ${sLabel} • ${code}`;
+      watchdogStatus.innerText = `Playing Server 2 (${s2Label} • ${code})`;
     }
   }
 
@@ -946,10 +893,10 @@
     }
   }
 
-  function updateServerButtonStyles(num) {
+  function updateServerButtonStyles(num, s2Provider = "") {
     const b1 = document.getElementById("btnServer1");
-    const b2 = document.getElementById("btnServer2Salt");
-    const b3 = document.getElementById("btnServer3Nxsha");
+    const bSalt = document.getElementById("btnServer2Salt");
+    const bNxsha = document.getElementById("btnServer2Nxsha");
     const apply = (btn, active) => {
       if (!btn) return;
       btn.style.borderColor = active ? "var(--accent)" : "";
@@ -957,182 +904,110 @@
       btn.style.background = active ? "rgba(129,140,248,0.18)" : "";
     };
     apply(b1, num === 1);
-    apply(b2, num === 2);
-    apply(b3, num === 3);
+    const activeS2 = num === 2 ? (s2Provider || autoPlayState?.server2?.provider || "animesalt") : "";
+    apply(bSalt, num === 2 && activeS2 === "animesalt");
+    apply(bNxsha, num === 2 && activeS2 === "nxsha");
   }
 
-  async function switchToServer(num) {
+  function switchToServer2Provider(provName) {
+    if (!autoPlayState) return;
+    const candidate = autoPlayState.server2Providers?.[provName] || (autoPlayState.server2?.provider === provName ? autoPlayState.server2 : null);
+    if (candidate?.stream) {
+      autoPlayState.server2 = candidate;
+      autoPlayState.activeLangCode = getDefaultLangCode(candidate) || "hin";
+    } else if (candidate?.error) {
+      watchdogStatus.innerText = `Server 2 (${provName}) unavailable: ${candidate.error}`;
+      return;
+    }
+    switchToServer(2);
+  }
+
+  function switchToServer(num) {
     if (!autoPlayState) return;
     clearStallWatchdog();
     autoPlayState.activeServer = num;
-    updateServerButtonStyles(num);
-
     if (num === 1 && autoPlayState.server1?.stream) {
-      langPillsBar.innerHTML = "";
+      updateServerButtonStyles(1);
       const s = autoPlayState.server1.stream;
       const playUrl = s.proxiedUrl || toBrowserPlayableUrl(s.url, s.referer || "");
       playStream(playUrl, s.type || "hls", `Server 1 (${autoPlayState.server1.provider}) — Ep ${autoPlayState.ep}`, autoPlayState.server1.subtitles || []);
       armStallWatchdog(`Server 1: ${autoPlayState.server1.provider}`);
-      return;
-    }
-
-    if (num === 3 && !ENABLE_SERVER_3) {
-      watchdogStatus.innerText = "Server 3 (Nxsha) is temporarily disabled.";
-      return;
-    }
-
-    if (num === 2 || num === 3) {
-      const slot = num === 2 ? "server2" : "server3";
-      const label = num === 2 ? "Server 2 (AnimeSalt)" : "Server 3 (Nxsha)";
-      if (!autoPlayState[slot]?.stream) {
-        if (num === 3 && !autoPlayState.tmdbId && !autoPlayState.imdbId) {
-          watchdogStatus.innerText = "Server 3 (Nxsha) needs a TMDB ID or IMDb ID.";
-          return;
-        }
-        watchdogStatus.innerText = `Loading ${label}...`;
-        try {
-          const srvUrl = new URL(
-            `/watch/auto/${encodeURIComponent(autoPlayState.anilistId || autoPlayState.tmdbId || autoPlayState.imdbId)}/${encodeURIComponent(autoPlayState.audio)}/${encodeURIComponent(autoPlayState.ep)}`,
-            window.location.origin
-          );
-          srvUrl.searchParams.set("server", String(num));
-          srvUrl.searchParams.set("lang", num === 3 ? "hi" : "hin");
-          if (num === 3) {
-            if (autoPlayState.tmdbId) srvUrl.searchParams.set("tmdbId", autoPlayState.tmdbId);
-            if (autoPlayState.imdbId) srvUrl.searchParams.set("imdbId", autoPlayState.imdbId);
-            srvUrl.searchParams.set("season", String(autoPlayState.season || 1));
-            srvUrl.searchParams.set("type", "tv");
-          }
-          const r = await fetch(srvUrl.href);
-          const d = await r.json();
-          if (!r.ok || !d?.success) {
-            watchdogStatus.innerText = d?.error || `${label} unavailable (HTTP ${r.status})`;
-            return;
-          }
-          autoPlayState[slot] = d[slot] || d;
-        } catch (err) {
-          watchdogStatus.innerText = `${label} error: ${err.message}`;
-          return;
-        }
-      }
-      const srv = autoPlayState[slot];
-      const code = autoPlayState.activeLangCode && srv.streamsByLanguage?.[autoPlayState.activeLangCode]
-        ? autoPlayState.activeLangCode
-        : getDefaultLangCode(srv);
+    } else if (num === 2 && autoPlayState.server2?.stream) {
+      const s2 = autoPlayState.server2;
+      const s2Prov = s2.provider || "animesalt";
+      const s2Label = s2Prov === "nxsha" ? "Nxsha" : "AnimeSalt";
+      updateServerButtonStyles(2, s2Prov);
+      const code = autoPlayState.activeLangCode || getDefaultLangCode(s2);
       autoPlayState.activeLangCode = code;
       window.activeAnimeSaltLang = code || "hin";
-      renderLanguagePills(srv);
-      const url = (code && srv.streamsByLanguage?.[code]) || srv.stream?.proxiedUrl || srv.stream?.url || srv.url;
-      const streamType = srv.stream?.type || (url.includes(".mp4") && !url.includes(".m3u8") ? "mp4" : "hls");
-      playStream(url, streamType, `${label} • ${(code || "hin").toUpperCase()} — Ep ${autoPlayState.ep}`, srv.subtitles || []);
-      watchdogStatus.innerText = `Playing ${label} (${code || "hin"})`;
+      renderLanguagePills(s2);
+      const url = (code && s2.streamsByLanguage?.[code]) || s2.stream.proxiedUrl || s2.stream.url;
+      const streamType = s2.stream?.type || (url.includes(".mp4") && !url.includes(".m3u8") ? "mp4" : "hls");
+      playStream(url, streamType, `Server 2 (${s2Label} • ${(code || "hin").toUpperCase()}) — Ep ${autoPlayState.ep}`, s2.subtitles || []);
+      watchdogStatus.innerText = `Playing Server 2 (${s2Label} • ${code || "hin"})`;
+    } else if (num === 2) {
+      watchdogStatus.innerText = autoPlayState.server2?.error || "Server 2 unavailable for this episode";
     }
   }
 
   async function playAutoWaterfall() {
     const id = document.getElementById("anilistId").value.trim();
-    const tmdbId = (document.getElementById("tmdbId")?.value || "").trim();
-    const imdbId = (document.getElementById("imdbId")?.value || "").trim();
-    const season = (document.getElementById("seasonNum")?.value || "1").trim() || "1";
     const ep = document.getElementById("epNum").value.trim() || "1";
     const audio = document.getElementById("audioSelect").value || "sub";
     if (!id) return alert("Please enter an AniList ID");
 
     const btn = document.getElementById("autoPlayBtn");
     btn.disabled = true;
-    playerTitle.innerText = `Resolving Server 1 (JP/EN Waterfall) for AniList ${id} Ep ${ep}...`;
+    playerTitle.innerText = `Resolving Server 1 Waterfall + Server 2 for AniList ${id} Ep ${ep}...`;
     watchdogStatus.innerText = "Checking Server 1 providers sequentially...";
 
     try {
-      const res = await fetch(`/watch/auto/${encodeURIComponent(id)}/${encodeURIComponent(audio)}/${encodeURIComponent(ep)}?server=1`);
+      const res = await fetch(`/watch/auto/${encodeURIComponent(id)}/${encodeURIComponent(audio)}/${encodeURIComponent(ep)}`);
       const data = await res.json();
       if (!res.ok || !data?.success) {
         watchdogStatus.innerText = data?.error || `HTTP ${res.status}`;
-        document.getElementById("serverSwitchBar").style.display = "flex";
-        autoPlayState = { anilistId: id, tmdbId, imdbId, season, ep, audio, activeServer: 1, server1: null, server2: null, server3: null, excluded: [], failoverInFlight: false };
         return;
       }
+      const defaultCode = getDefaultLangCode(data.server2);
       if (data.title) {
         window.activeAnimeId = String(id);
         window.activeAnimeTitle = data.title;
       }
+      window.activeAnimeSaltLang = defaultCode || "hin";
       autoPlayState = {
         anilistId: id,
-        tmdbId,
-        imdbId,
-        season,
         ep,
         audio,
         activeServer: 1,
         server1: data.server1,
-        server2: null,
-        server3: null,
+        server2: data.server2,
+        server2Providers: data.server2Providers || null,
         currentProvider: data.server1?.provider || null,
         fallbackProviders: data.server1?.fallbackProviders || [],
         excluded: [],
-        activeLangCode: "hin",
+        activeLangCode: defaultCode,
         failoverInFlight: false,
       };
-      langPillsBar.innerHTML = "";
+      const bSalt = document.getElementById("btnServer2Salt");
+      const bNxsha = document.getElementById("btnServer2Nxsha");
+      if (bSalt) bSalt.style.opacity = data.server2Providers?.animesalt?.stream ? "1" : "0.5";
+      if (bNxsha) bNxsha.style.opacity = data.server2Providers?.nxsha?.stream ? "1" : "0.5";
+      renderLanguagePills(data.server2);
       document.getElementById("serverSwitchBar").style.display = "flex";
-      switchToServer(1);
+
+      if (data.server1?.stream) {
+        updateServerButtonStyles(1);
+        const s = data.server1.stream;
+        const playUrl = s.proxiedUrl || toBrowserPlayableUrl(s.url, s.referer || "");
+        playStream(playUrl, s.type || "hls", `Server 1 (${data.server1.provider}) — Ep ${ep} (${audio})`, data.server1.subtitles || []);
+        armStallWatchdog(`Server 1: ${data.server1.provider}`);
+      } else if (data.server2?.stream) {
+        switchToServer(2);
+      }
     } catch (e) {
       watchdogStatus.innerText = `Error: ${e.message}`;
     } finally {
       btn.disabled = false;
-    }
-  }
-
-  function findHlsAudioTrackIndex(tracks, targetCode = "hi") {
-    if (!Array.isArray(tracks) || !tracks.length) return -1;
-    const rawCode = String(targetCode || "hi").trim().toLowerCase();
-    const isHindiReq = /^(?:hi|hin|hindi|hi-in)$/i.test(rawCode);
-    return tracks.findIndex((t) => {
-      const tl = String(t.lang || "").trim().toLowerCase();
-      const tn = String(t.name || "").trim().toLowerCase();
-      if (isHindiReq) {
-        return tl === "hi" || tl === "hin" || tl === "hi-in" || tn.includes("hindi");
-      }
-      const fullName = (PLAYER_LANG_LABELS[rawCode] || rawCode).toLowerCase();
-      const aliasMap = { en: "eng", eng: "en", ja: "jpn", jpn: "ja", ta: "tam", tam: "ta", te: "tel", tel: "te", kn: "kan", kan: "kn", ml: "mal", mal: "ml" };
-      const alt = aliasMap[rawCode] || rawCode;
-      return tl === rawCode || tl === alt || tn.includes(fullName) || tn === rawCode;
-    });
-  }
-
-  function applyPreferredHlsAudioTrack(hlsInstance) {
-    const tracks = hlsInstance?.audioTracks;
-    if (!Array.isArray(tracks) || !tracks.length) return;
-    const fallbackDef = autoPlayState?.activeServer === 3 ? "hi" : "hin";
-    const preferredCode = (autoPlayState?.activeLangCode || window.activeAnimeSaltLang || fallbackDef).toLowerCase();
-    let idx = findHlsAudioTrackIndex(tracks, preferredCode);
-    if (idx < 0 && !/^(?:hi|hin|hindi|hi-in)$/i.test(preferredCode)) {
-      idx = findHlsAudioTrackIndex(tracks, "hi");
-    }
-    if (idx >= 0) {
-      if (hlsInstance.audioTrack !== idx) {
-        hlsInstance.audioTrack = idx;
-      }
-      if (watchdogStatus) {
-        watchdogStatus.innerText = `Audio track: ${tracks[idx].name || tracks[idx].lang || preferredCode}`;
-      }
-    }
-    // Expose all in-playlist tracks as switchable language pills if missing from server metadata
-    const srvSlot = autoPlayState?.activeServer === 3 ? autoPlayState?.server3 : autoPlayState?.server2;
-    if (autoPlayState?.activeServer >= 2 && tracks.length > 1 && !(srvSlot?.availableLanguages?.length > 1)) {
-      const hinCode = autoPlayState?.activeServer === 3 ? "hi" : "hin";
-      const mapped = tracks.map((t, i) => {
-        const rawCode = String(t.lang || t.name || `trk${i}`).trim().toLowerCase();
-        const normCode = /\b(?:hi|hin|hindi|hi-in)\b/i.test(rawCode) ? hinCode
-          : /\b(?:eng|en|english)\b/i.test(rawCode) ? "en"
-          : /\b(?:jpn|ja|jp|japanese)\b/i.test(rawCode) ? "ja"
-          : /\b(?:tam|ta|tamil)\b/i.test(rawCode) ? "ta"
-          : /\b(?:tel|te|telugu)\b/i.test(rawCode) ? "te"
-          : rawCode.slice(0, 3);
-        const label = PLAYER_LANG_LABELS[normCode] || t.name || normCode.toUpperCase();
-        return { code: normCode, name: label, label };
-      });
-      renderLanguagePills({ availableLanguages: mapped, defaultLanguage: preferredCode });
     }
   }
 
@@ -1188,10 +1063,6 @@
         if (currentHls) currentHls.destroy();
         currentHls = new Hls({
           enableWorker: true,
-          startLevel: -1,
-          maxBufferLength: 20,
-          maxMaxBufferLength: 40,
-          backBufferLength: 15,
           lowLatencyMode: false,
           progressive: false,
           manifestLoadingTimeOut: 25000,
@@ -1209,14 +1080,10 @@
         currentHls.on(Hls.Events.MANIFEST_PARSED, () => {
           manifestLoaded = true;
           clearStallWatchdog();
-          applyPreferredHlsAudioTrack(currentHls);
           if (resumeTime > 0) {
             try { video.currentTime = resumeTime; } catch {}
           }
           video.play().catch(() => {});
-        });
-        currentHls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
-          applyPreferredHlsAudioTrack(currentHls);
         });
         currentHls.on(Hls.Events.ERROR, (event, data) => {
           if (!data.fatal) {
@@ -1275,48 +1142,20 @@
     });
   }
 
-  async function testProviderEndpoint(provider, id, ep, audio, extra = {}) {
+  async function testProviderEndpoint(provider, id, ep, audio) {
     try {
-      let watchPath = "";
-      const timeoutMs = (provider === "animesalt" || provider === "nxsha") ? 25000 : 15000;
+      const epRes = await fetch(`/episodes/${provider}/${id}?map=false`);
+      if (!epRes.ok) return { provider, status: "error", error: `HTTP ${epRes.status}` };
+      const epData = await epRes.json();
+      const pObj = epData[provider];
+      if (!pObj) return { provider, status: "not_found" };
 
-      if (provider === "nxsha") {
-        const tmdbId = String(extra.tmdbId || "").trim();
-        const imdbId = String(extra.imdbId || "").trim();
-        const season = String(extra.season || "1").trim() || "1";
-        if (!tmdbId && !imdbId) {
-          return { provider, status: "needs_id", error: "Needs TMDB/IMDb ID" };
-        }
-        const targetId = tmdbId || imdbId;
-        const u = new URL(`/watch/nxsha/${encodeURIComponent(targetId)}/${encodeURIComponent(audio)}/${encodeURIComponent(ep)}`, window.location.origin);
-        u.searchParams.set("season", season);
-        u.searchParams.set("type", "tv");
-        if (tmdbId) u.searchParams.set("tmdbId", tmdbId);
-        if (imdbId) u.searchParams.set("imdbId", imdbId);
-        watchPath = `${u.pathname}${u.search}`;
-      } else {
-        if (!String(id || "").trim()) {
-          return { provider, status: "needs_anilist", error: "Needs AniList ID" };
-        }
-        const epRes = await fetch(`/episodes/${provider}/${id}?map=false`, {
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-        if (!epRes.ok) return { provider, status: "error", error: `HTTP ${epRes.status}` };
-        const epData = await epRes.json();
-        const pObj = epData[provider];
-        if (!pObj) return { provider, status: "not_found" };
-        if (pObj.error) return { provider, status: "error", error: pObj.error };
+      const epList = pObj.episodes?.[audio] || pObj.episodes?.sub || [];
+      const targetEp = epList.find(e => e.number == ep) || epList[0];
+      if (!targetEp) return { provider, status: "no_episodes" };
 
-        const epList = pObj.episodes?.[audio] || pObj.episodes?.sub || [];
-        const targetEp = epList.find(e => e.number == ep) || epList[0];
-        if (!targetEp) return { provider, status: "no_episodes" };
-
-        watchPath = targetEp.id.startsWith("/") ? targetEp.id : `/${targetEp.id}`;
-      }
-
-      const watchRes = await fetch(watchPath, {
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      const watchPath = targetEp.id.startsWith("/") ? targetEp.id : `/${targetEp.id}`;
+      const watchRes = await fetch(watchPath);
       if (!watchRes.ok) return { provider, status: "error", error: `Watch HTTP ${watchRes.status}` };
       const watchData = await watchRes.json();
 
@@ -1340,193 +1179,26 @@
         watchPath
       };
     } catch (e) {
-      const msg = e?.name === "TimeoutError" || /aborted/i.test(e?.message || "")
-        ? "Timed out (fail-fast)"
-        : e.message;
-      return { provider, status: "error", error: msg };
+      return { provider, status: "error", error: e.message };
     }
-  }
-
-  function renderProviderScanRow(p, res, id, ep, audio) {
-    const row = document.getElementById(`row-${p}`);
-    if (!row) return false;
-
-    if (res.status === "ok") {
-      const firstStream = res.streams[0];
-      const firstEmbed = res.embeds?.[0];
-      const hasHls = res.streams.some(s => s.type === "hls" || (s.url && s.url.includes(".m3u8")));
-
-      const primary = firstStream || firstEmbed;
-      const type = primary.type || (hasHls ? "hls" : "embed");
-      const streamUrl = primary.url || primary.embed || "";
-      const serverName = primary.server || primary.name || "Default";
-
-      const badgeClass = type === "hls" ? "badge-ready" : (type === "mp4" ? "badge-ready" : "badge-embed");
-      const typeLabel = type === "hls" ? "HLS (.m3u8)" : (type === "mp4" ? "Direct MP4" : "Embed Player");
-
-      window.providerScanResults = window.providerScanResults || {};
-      window.providerScanResults[p] = {
-        provider: p,
-        id,
-        ep,
-        audio,
-        type,
-        streamUrl: normalizePlayableUrl(streamUrl),
-        playableUrl: type === "embed" ? normalizePlayableUrl(streamUrl) : toBrowserPlayableUrl(streamUrl, primary.referer || ""),
-        subtitles: res.subtitles || [],
-        streams: res.streams,
-        downloads: res.downloads || [],
-        defaultLanguage: res.defaultLanguage || null,
-        availableLanguages: res.availableLanguages || [],
-        streamsByLanguage: res.streamsByLanguage || null,
-        serverName
-      };
-
-      const defLang = getDefaultLangCode(res) || (p === "nxsha" ? "hi" : "hin");
-      const rowLangHtml = Array.isArray(res.availableLanguages) && res.availableLanguages.length
-        ? `<div class="row-lang-pills" id="row-langs-${p}">${res.availableLanguages.map((l) => {
-            const isAct = l.code === defLang;
-            const lbl = l.name || l.label || l.code;
-            return `<button type="button" class="row-lang-pill${isAct ? " active" : ""}" data-lang="${escapeHtml(l.code)}" onclick="switchRowLanguage('${p}', '${escapeHtml(l.code)}')">${escapeHtml(lbl)} (${escapeHtml(l.code)})</button>`;
-          }).join("")}</div>`
-        : "";
-      row.innerHTML = `
-        <td><strong>${p}</strong></td>
-        <td><span class="status-badge ${badgeClass}">● Ready</span></td>
-        <td><strong>${typeLabel}</strong></td>
-        <td>
-          <div>${serverName} (${res.streams.length} stream${res.streams.length > 1 ? 's' : ''})</div>
-          ${rowLangHtml}
-        </td>
-        <td>
-          <div class="action-links">
-            <button class="play-btn" onclick="playScannedProvider('${p}')">
-              ▶️ Play
-            </button>
-            <button class="dl-btn" onclick="openDownloadModal('${p}')">
-              ⬇️ Download
-            </button>
-            <button class="icon-link" onclick="copyScannedUrl('${p}')">
-              📋 Copy
-            </button>
-            <a class="icon-link" href="${res.watchPath}" target="_blank">
-              ↗️ JSON
-            </a>
-          </div>
-        </td>
-      `;
-      return true;
-    }
-
-    if (res.status === "needs_anilist") {
-      row.innerHTML = `
-        <td><strong>${p}</strong></td>
-        <td><span class="status-badge badge-warn">Needs AniList ID</span></td>
-        <td>—</td>
-        <td>—</td>
-        <td>—</td>
-      `;
-    } else if (res.status === "needs_id") {
-      row.innerHTML = `
-        <td><strong>${p}</strong></td>
-        <td><span class="status-badge badge-warn">⚠️ Needs TMDB/IMDb ID</span></td>
-        <td>—</td>
-        <td>—</td>
-        <td>—</td>
-      `;
-    } else if (res.status === "no_streams") {
-      row.innerHTML = `
-        <td><strong>${p}</strong></td>
-        <td><span class="status-badge badge-warn">⚠️ Episode found, no stream</span></td>
-        <td>—</td>
-        <td>—</td>
-        <td><a class="icon-link" href="${res.watchPath}" target="_blank">↗️ JSON</a></td>
-      `;
-    } else if (res.status === "no_episodes" || res.status === "not_found") {
-      row.innerHTML = `
-        <td><strong>${p}</strong></td>
-        <td><span class="status-badge badge-error">✕ No Catalog Match</span></td>
-        <td>—</td>
-        <td>—</td>
-        <td>—</td>
-      `;
-    } else {
-      row.innerHTML = `
-        <td><strong>${p}</strong></td>
-        <td><span class="status-badge badge-error">✕ ${escapeHtml(res.error || "Unavailable")}</span></td>
-        <td>—</td>
-        <td>—</td>
-        <td>—</td>
-      `;
-    }
-    return false;
-  }
-
-  async function scanNxshaOnly() {
-    if (!ENABLE_SERVER_3) {
-      const scanStatus = document.getElementById("scanStatus");
-      if (scanStatus) scanStatus.innerText = "Server 3 (Nxsha) is temporarily disabled.";
-      return;
-    }
-    const id = document.getElementById("anilistId").value.trim();
-    const tmdbId = (document.getElementById("tmdbId")?.value || "").trim();
-    const imdbId = (document.getElementById("imdbId")?.value || "").trim();
-    const season = (document.getElementById("seasonNum")?.value || "1").trim() || "1";
-    const ep = document.getElementById("epNum").value.trim() || 1;
-    const audio = document.getElementById("audioSelect").value;
-    const btn = document.getElementById("scanNxshaBtn");
-    const scanStatus = document.getElementById("scanStatus");
-    const tbody = document.getElementById("resultsBody");
-
-    if (!tmdbId && !imdbId) {
-      return alert("Please enter a TMDB ID or IMDb ID for Nxsha");
-    }
-
-    btn.disabled = true;
-    scanStatus.innerText = `Scanning Nxsha (${tmdbId ? `TMDB ${tmdbId}` : `IMDb ${imdbId}`} S${season}E${ep})...`;
-    tbody.innerHTML = `
-      <tr id="row-nxsha">
-        <td><strong>nxsha</strong></td>
-        <td><span class="status-badge badge-checking">⏳ Checking...</span></td>
-        <td>—</td>
-        <td>—</td>
-        <td>—</td>
-      </tr>
-    `;
-
-    const res = await testProviderEndpoint("nxsha", id, ep, audio, { tmdbId, imdbId, season });
-    const ready = renderProviderScanRow("nxsha", res, id || tmdbId || imdbId, ep, audio);
-
-    btn.disabled = false;
-    scanStatus.innerText = ready
-      ? `Nxsha scan complete: ${res.streams.length} stream(s) ready.`
-      : `Nxsha scan finished: ${res.error || res.status}.`;
   }
 
   async function scanAllProviders() {
     const id = document.getElementById("anilistId").value.trim();
-    const tmdbId = (document.getElementById("tmdbId")?.value || "").trim();
-    const imdbId = (document.getElementById("imdbId")?.value || "").trim();
-    const season = (document.getElementById("seasonNum")?.value || "1").trim() || "1";
     const ep = document.getElementById("epNum").value.trim() || 1;
     const audio = document.getElementById("audioSelect").value;
     const btn = document.getElementById("scanBtn");
     const scanStatus = document.getElementById("scanStatus");
     const tbody = document.getElementById("resultsBody");
 
-    if (!id && (!ENABLE_SERVER_3 || (!tmdbId && !imdbId))) {
-      return alert(ENABLE_SERVER_3 ? "Please enter an AniList ID, TMDB ID, or IMDb ID" : "Please enter an AniList ID (Server 3 Nxsha is temporarily disabled)");
-    }
+    if (!id) return alert("Please enter an AniList ID");
 
-    const tmdbOnly = ENABLE_SERVER_3 && !id && Boolean(tmdbId || imdbId);
     btn.disabled = true;
-    scanStatus.innerText = tmdbOnly
-      ? "TMDB/IMDb-only scan: skipping AniList providers and scanning Nxsha..."
-      : `Scanning ${PROVIDERS.length} active providers...`;
+    scanStatus.innerText = "Scanning 6 active providers...";
     tbody.innerHTML = PROVIDERS.map(p => `
       <tr id="row-${p}">
         <td><strong>${p}</strong></td>
-        <td><span class="status-badge ${tmdbOnly && p !== "nxsha" ? "badge-warn" : "badge-checking"}">${tmdbOnly && p !== "nxsha" ? "Needs AniList ID" : "⏳ Checking..."}</span></td>
+        <td><span class="status-badge badge-checking">⏳ Checking...</span></td>
         <td>—</td>
         <td>—</td>
         <td>—</td>
@@ -1534,19 +1206,96 @@
     `).join("");
 
     let successCount = 0;
-    const targets = tmdbOnly ? ["nxsha"] : PROVIDERS;
 
-    await Promise.all(targets.map(async (p) => {
-      const res = await testProviderEndpoint(p, id, ep, audio, { tmdbId, imdbId, season });
-      if (renderProviderScanRow(p, res, id || tmdbId || imdbId, ep, audio)) {
+    await Promise.all(PROVIDERS.map(async (p) => {
+      const res = await testProviderEndpoint(p, id, ep, audio);
+      const row = document.getElementById(`row-${p}`);
+      if (!row) return;
+
+      if (res.status === "ok") {
         successCount++;
+        const firstStream = res.streams[0];
+        const firstEmbed = res.embeds?.[0];
+        const hasHls = res.streams.some(s => s.type === "hls" || (s.url && s.url.includes(".m3u8")));
+        const hasMp4 = res.streams.some(s => s.type === "mp4");
+
+        const primary = firstStream || firstEmbed;
+        const type = primary.type || (hasHls ? "hls" : "embed");
+        const streamUrl = primary.url || primary.embed || "";
+        const serverName = primary.server || primary.name || "Default";
+
+        const badgeClass = type === "hls" ? "badge-ready" : (type === "mp4" ? "badge-ready" : "badge-embed");
+        const typeLabel = type === "hls" ? "HLS (.m3u8)" : (type === "mp4" ? "Direct MP4" : "Embed Player");
+
+        window.providerScanResults = window.providerScanResults || {};
+        window.providerScanResults[p] = {
+          provider: p,
+          id,
+          ep,
+          audio,
+          type,
+          streamUrl: normalizePlayableUrl(streamUrl),
+          playableUrl: type === "embed" ? normalizePlayableUrl(streamUrl) : toBrowserPlayableUrl(streamUrl, primary.referer || ""),
+          subtitles: res.subtitles || [],
+          streams: res.streams,
+          downloads: res.downloads || [],
+          defaultLanguage: res.defaultLanguage || null,
+          availableLanguages: res.availableLanguages || [],
+          streamsByLanguage: res.streamsByLanguage || null,
+          serverName
+        };
+
+        row.innerHTML = `
+          <td><strong>${p}</strong></td>
+          <td><span class="status-badge ${badgeClass}">● Ready</span></td>
+          <td><strong>${typeLabel}</strong></td>
+          <td>${serverName} (${res.streams.length} stream${res.streams.length > 1 ? 's' : ''})</td>
+          <td>
+            <div class="action-links">
+              <button class="play-btn" onclick="playScannedProvider('${p}')">
+                ▶️ Play
+              </button>
+              <button class="dl-btn" onclick="openDownloadModal('${p}')">
+                ⬇️ Download
+              </button>
+              <button class="icon-link" onclick="copyScannedUrl('${p}')">
+                📋 Copy
+              </button>
+              <a class="icon-link" href="${res.watchPath}" target="_blank">
+                ↗️ JSON
+              </a>
+            </div>
+          </td>
+        `;
+      } else if (res.status === "no_streams") {
+        row.innerHTML = `
+          <td><strong>${p}</strong></td>
+          <td><span class="status-badge badge-warn">⚠️ Episode found, no stream</span></td>
+          <td>—</td>
+          <td>—</td>
+          <td><a class="icon-link" href="${res.watchPath}" target="_blank">↗️ JSON</a></td>
+        `;
+      } else if (res.status === "no_episodes" || res.status === "not_found") {
+        row.innerHTML = `
+          <td><strong>${p}</strong></td>
+          <td><span class="status-badge badge-error">✕ No Catalog Match</span></td>
+          <td>—</td>
+          <td>—</td>
+          <td>—</td>
+        `;
+      } else {
+        row.innerHTML = `
+          <td><strong>${p}</strong></td>
+          <td><span class="status-badge badge-error">✕ ${res.error || "Unavailable"}</span></td>
+          <td>—</td>
+          <td>—</td>
+          <td>—</td>
+        `;
       }
     }));
 
     btn.disabled = false;
-    scanStatus.innerText = tmdbOnly
-      ? `TMDB/IMDb scan complete: ${successCount} provider(s) ready (Nxsha).`
-      : `Scan complete: ${successCount} provider(s) ready with stream output.`;
+    scanStatus.innerText = `Scan complete: ${successCount} provider(s) ready with stream output.`;
   }
 
   let downloadJobInProgress = false;
@@ -1641,40 +1390,25 @@
     const ep = document.getElementById("epNum").value.trim() || "1";
     const audio = document.getElementById("audioSelect").value || "sub";
     const quality = document.getElementById("dlQualitySelect")?.value || "720p";
+    if (!id) return alert("Please enter an AniList ID");
 
     const btn = document.getElementById("autoDownloadBtn");
     const idleHtml = `<span>⬇️ Download Episode MP4</span>`;
-    const activeSrv = autoPlayState?.activeServer || 1;
-    const serverParam = activeSrv === 3 ? "3" : activeSrv === 2 ? "2" : "1";
-    const tmdbVal = (autoPlayState?.tmdbId || document.getElementById("tmdbId")?.value || "").trim();
-    const imdbVal = (autoPlayState?.imdbId || document.getElementById("imdbId")?.value || "").trim();
-    if (!id && !(serverParam === "3" && (tmdbVal || imdbVal))) {
-      return alert("Please enter an AniList ID, TMDB ID, or IMDb ID");
-    }
-    const activeProv = serverParam === "3"
-      ? "nxsha"
-      : serverParam === "2"
-        ? "animesalt"
-        : (autoPlayState?.currentProvider || autoPlayState?.server1?.provider || "");
-    const lang = serverParam === "3"
-      ? (autoPlayState?.activeLangCode || window.activeAnimeSaltLang || "hi")
-      : serverParam === "2"
-        ? (autoPlayState?.activeLangCode || window.activeAnimeSaltLang || "hin")
-        : "";
+    const isServer2 = autoPlayState?.activeServer === 2;
+    const activeProv = isServer2
+      ? (autoPlayState?.server2?.provider || "animesalt")
+      : (autoPlayState?.currentProvider || autoPlayState?.server1?.provider || "");
+    const serverParam = (isServer2 || activeProv === "animesalt" || activeProv === "nxsha") ? "2" : "1";
+    const lang = serverParam === "2"
+      ? (autoPlayState?.activeLangCode || window.activeAnimeSaltLang || "hin")
+      : "";
 
     const dlUrl = new URL("/download", window.location.origin);
-    dlUrl.searchParams.set("anilistId", id || tmdbVal || imdbVal);
+    dlUrl.searchParams.set("anilistId", id);
     dlUrl.searchParams.set("episode", ep);
     dlUrl.searchParams.set("audio", audio);
     dlUrl.searchParams.set("server", serverParam);
     dlUrl.searchParams.set("quality", quality);
-    if (serverParam === "3") {
-      const seasonVal = (autoPlayState?.season || document.getElementById("seasonNum")?.value || "1").trim() || "1";
-      if (tmdbVal) dlUrl.searchParams.set("tmdbId", tmdbVal);
-      if (imdbVal) dlUrl.searchParams.set("imdbId", imdbVal);
-      dlUrl.searchParams.set("season", seasonVal);
-      dlUrl.searchParams.set("type", "tv");
-    }
     const knownTitle = getResolvedTitleForId(id);
     if (knownTitle) dlUrl.searchParams.set("title", knownTitle);
     if (activeProv) dlUrl.searchParams.set("provider", activeProv);
@@ -1698,8 +1432,9 @@
     const audio = document.getElementById("audioSelect").value || "sub";
     const quality = document.getElementById("dlQualitySelect")?.value || "720p";
     const isCustom = providerKey === "custom";
-    const modalServer = providerKey === "nxsha" ? "3" : providerKey === "animesalt" ? "2" : "1";
-    const saltCode = (modalServer === "2" || modalServer === "3")
+    const isServer2Prov = providerKey === "animesalt" || providerKey === "nxsha";
+    const modalServer = isServer2Prov ? "2" : "1";
+    const saltCode = isServer2Prov
       ? (window.activeAnimeSaltLang || getDefaultLangCode(data) || "hin")
       : "";
     const knownTitle = isCustom ? "Custom Video" : (getResolvedTitleForId(id) || "Anime");
@@ -1709,16 +1444,10 @@
     const explicitFilenameParam = isCustom || (knownTitle && knownTitle !== "Anime")
       ? `&filename=${encodeURIComponent(filenameBase + ".mp4")}`
       : "";
-    const nxshaTmdb = modalServer === "3" ? (document.getElementById("tmdbId")?.value || "").trim() : "";
-    const nxshaImdb = modalServer === "3" ? (document.getElementById("imdbId")?.value || "").trim() : "";
-    const nxshaSeason = modalServer === "3" ? ((document.getElementById("seasonNum")?.value || "1").trim() || "1") : "";
-    const nxshaParams = modalServer === "3"
-      ? `${nxshaTmdb ? `&tmdbId=${encodeURIComponent(nxshaTmdb)}` : ""}${nxshaImdb ? `&imdbId=${encodeURIComponent(nxshaImdb)}` : ""}&season=${encodeURIComponent(nxshaSeason)}&type=tv`
-      : "";
     const downloadUrl = isCustom
       ? `${window.location.origin}/download?url=${encodeURIComponent(data.streamUrl)}&filename=${encodeURIComponent(filenameBase)}.mp4&quality=${encodeURIComponent(quality)}`
-      : `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&server=${modalServer}&provider=${encodeURIComponent(providerKey)}${saltLang}${titleParam}&quality=${encodeURIComponent(quality)}${explicitFilenameParam}${nxshaParams}`;
-    const autoFallbackUrl = `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&server=${modalServer}${saltLang}${titleParam}&quality=${encodeURIComponent(quality)}${explicitFilenameParam}${nxshaParams}`;
+      : `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&server=${modalServer}&provider=${encodeURIComponent(providerKey)}${saltLang}${titleParam}&quality=${encodeURIComponent(quality)}${explicitFilenameParam}`;
+    const autoFallbackUrl = `${window.location.origin}/download?anilistId=${encodeURIComponent(id)}&episode=${encodeURIComponent(ep)}&audio=${encodeURIComponent(audio)}&server=${modalServer}${saltLang}${titleParam}&quality=${encodeURIComponent(quality)}${explicitFilenameParam}`;
 
     modalTitle.innerText = `⬇️ Download Video Options (${providerKey.toUpperCase()})`;
     let html = `
@@ -1827,72 +1556,37 @@
     });
   }
 
-  function switchRowLanguage(p, code) {
-    const item = window.providerScanResults?.[p];
-    if (!item) return;
-    item.defaultLanguage = code;
-    window.activeAnimeSaltLang = code;
-
-    const pillContainer = document.getElementById(`row-langs-${p}`);
-    if (pillContainer) {
-      for (const btn of pillContainer.querySelectorAll(".row-lang-pill")) {
-        btn.classList.toggle("active", btn.getAttribute("data-lang") === code);
-      }
-    }
-
-    const langUrl = item.streamsByLanguage?.[code];
-    if (langUrl) {
-      item.streamUrl = normalizePlayableUrl(langUrl);
-      item.playableUrl = toBrowserPlayableUrl(langUrl, "");
-    }
-
-    if (autoPlayState && ((p === "nxsha" && autoPlayState.activeServer === 3) || (p === "animesalt" && autoPlayState.activeServer === 2))) {
-      selectServer2Language(code);
-      return;
-    }
-    playScannedProvider(p, code);
-  }
-
-  function playScannedProvider(p, overrideLang = "") {
+  function playScannedProvider(p) {
     const item = window.providerScanResults?.[p];
     if (!item) return;
     clearStallWatchdog();
     if ((p === "animesalt" || p === "nxsha") && item.availableLanguages?.length) {
-      const defCode = overrideLang || getDefaultLangCode(item) || (p === "nxsha" ? "hi" : "hin");
-      const targetUrl = item.streamsByLanguage?.[defCode] || item.playableUrl || item.streamUrl;
-      item.defaultLanguage = defCode;
-      if (targetUrl) {
-        item.streamUrl = normalizePlayableUrl(targetUrl);
-        item.playableUrl = toBrowserPlayableUrl(targetUrl, "");
-      }
-      const srvNum = p === "nxsha" ? 3 : 2;
-      const srvObj = {
-        provider: p,
-        stream: { url: item.streamUrl, proxiedUrl: item.playableUrl },
-        streams: item.streams || [],
-        subtitles: item.subtitles || [],
-        defaultLanguage: defCode,
-        availableLanguages: item.availableLanguages,
-        streamsByLanguage: item.streamsByLanguage,
-      };
+      const defCode = getDefaultLangCode(item) || "hin";
       window.activeAnimeSaltLang = defCode;
       autoPlayState = {
         anilistId: item.id,
         ep: item.ep,
         audio: item.audio,
-        activeServer: srvNum,
+        activeServer: 2,
         server1: null,
-        server2: srvNum === 2 ? srvObj : null,
-        server3: srvNum === 3 ? srvObj : null,
+        server2: {
+          provider: p,
+          stream: { url: item.streamUrl, proxiedUrl: item.playableUrl },
+          streams: item.streams || [],
+          subtitles: item.subtitles || [],
+          defaultLanguage: defCode,
+          availableLanguages: item.availableLanguages,
+          streamsByLanguage: item.streamsByLanguage,
+        },
         activeLangCode: defCode,
       };
-      renderLanguagePills(srvObj);
-      updateServerButtonStyles(srvNum);
+      renderLanguagePills(autoPlayState.server2);
+      updateServerButtonStyles(2, p);
       document.getElementById("serverSwitchBar").style.display = "flex";
     } else {
       autoPlayState = null;
     }
-    playStream(item.playableUrl || item.streamUrl, item.type, `${p} - Episode ${item.ep} (${item.audio})${overrideLang ? ` • ${overrideLang.toUpperCase()}` : ""}`, item.subtitles || []);
+    playStream(item.playableUrl || item.streamUrl, item.type, `${p} - Episode ${item.ep} (${item.audio})`, item.subtitles || []);
   }
 
   function copyScannedUrl(p) {

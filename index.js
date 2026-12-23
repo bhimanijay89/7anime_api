@@ -8,33 +8,21 @@ import anipmHandler                from "./providers/anipm.js";
 import animesaltHandler            from "./providers/animesalt.js";
 import nxshaHandler                from "./providers/nxsha.js";
 import { getEpisodesResponse, getFilteredEpisodesResponse } from "./core/episode-cache.js";
-import { ENABLE_SERVER_3, resolveProviders } from "./core/episode-strategy.js";
+import { resolveProviders }         from "./core/episode-strategy.js";
 import { resolveEpisodeDownloads }  from "./services/download-resolver.js";
 import { handleHlsProxy }           from "./services/hls-proxy.js";
-import { handleAutoStreamRequest, resolveAutoStream, getStreamCacheStatus } from "./services/stream-resolver.js";
-import {
-  getAsync,
-  setAsync,
-  isFresh,
-  mapTTL,
-  WATCH_TTL,
-  EPISODES_FRESH_TTL,
-  EPISODES_SWR_TTL,
-  swrGetOrSet,
-  _CACHE_ENABLED,
-} from "./core/smartcache.js";
+import { resolveAutoStream }        from "./services/stream-resolver.js";
+import { getAsync, setAsync, isFresh, mapTTL, WATCH_TTL, _CACHE_ENABLED } from "./core/smartcache.js";
 
 initHttpKeepAlive();
 
-function json(data, status = 200, extraHeaders = {}) {
+function json(data, status = 200) {
   return new Response(JSON.stringify(data, null, 2), {
     status,
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Expose-Headers": "X-Cache, X-Response-Time-Ms, ETag",
       "Cache-Control": status >= 400 ? "no-store, no-cache, must-revalidate" : "public, max-age=300",
-      ...extraHeaders,
     },
   });
 }
@@ -42,14 +30,6 @@ function json(data, status = 200, extraHeaders = {}) {
 const watchInflight = new Map();
 const mapInflight = new Map();
 const SIGNED_STREAM_WATCH_TTL = 60_000;
-
-const SERVER_3_DISABLED_RESPONSE = {
-  ok: false,
-  server: 3,
-  provider: "nxsha",
-  disabled: true,
-  error: "Server 3 (Nxsha) is temporarily disabled",
-};
 
 async function cachedWatch(cacheKey, handlerFn, ttl = WATCH_TTL) {
   const entry = await getAsync(cacheKey);
@@ -139,9 +119,6 @@ export default {
     m = path.match(/^\/episodes\/((?:[\w-]+\/)+)(\d+)\/?$/i);
     if (m) {
       const rawNames  = m[1].replace(/\/$/, "").split("/");
-      if (!ENABLE_SERVER_3 && rawNames.length === 1 && rawNames[0].toLowerCase() === "nxsha") {
-        return json(SERVER_3_DISABLED_RESPONSE, 503);
-      }
       const anilistId = m[2];
       const includeMap = url.searchParams.get("map") !== "false";
       const { resolved, unknown } = resolveProviders(rawNames);
@@ -155,23 +132,9 @@ export default {
         const season = (url.searchParams.get("season") || "").trim();
         const ep = (url.searchParams.get("ep") || "").trim();
         const type = (url.searchParams.get("type") || "").trim();
-        const forceFresh = ["1", "true", "yes"].includes(String(url.searchParams.get("fresh") || url.searchParams.get("refresh") || "").trim().toLowerCase());
-        const epCacheKey = `ep-filtered:${[...resolved].sort().join(",")}:${anilistId}:${includeMap}:${tmdbId}:${season}:${ep}:${type}`;
-        const { value: data, cacheStatus } = await swrGetOrSet(
-          epCacheKey,
-          () => getFilteredEpisodesResponse(anilistId, resolved, includeMap, { tmdbId, season, ep, type }),
-          {
-            freshMs: EPISODES_FRESH_TTL,
-            staleMs: EPISODES_SWR_TTL,
-            forceFresh,
-            shouldCache: (v) => Boolean(v && typeof v === "object"),
-          }
-        );
-        const payload = unknown.length ? { ...data, _unknownProviders: unknown } : data;
-        return json(payload, 200, {
-          "X-Cache": cacheStatus,
-          "Cache-Control": "public, max-age=1200, stale-while-revalidate=3600",
-        });
+        const data = await getFilteredEpisodesResponse(anilistId, resolved, includeMap, { tmdbId, season, ep, type });
+        if (unknown.length) data._unknownProviders = unknown;
+        return json(data);
       } catch (e) {
         return json({ error: e.message }, 500);
       }
@@ -181,21 +144,7 @@ export default {
     if (m) {
       const anilistId = m[1];
       try {
-        const forceFresh = ["1", "true", "yes"].includes(String(url.searchParams.get("fresh") || url.searchParams.get("refresh") || "").trim().toLowerCase());
-        const { value: data, cacheStatus } = await swrGetOrSet(
-          `ep-all:${anilistId}`,
-          () => getEpisodesResponse(anilistId, env),
-          {
-            freshMs: EPISODES_FRESH_TTL,
-            staleMs: EPISODES_SWR_TTL,
-            forceFresh,
-            shouldCache: (v) => Boolean(v && typeof v === "object"),
-          }
-        );
-        return json(data, 200, {
-          "X-Cache": cacheStatus,
-          "Cache-Control": "public, max-age=1200, stale-while-revalidate=3600",
-        });
+        return json(await getEpisodesResponse(anilistId, env));
       } catch (e) {
         return json({ error: e.message }, 500);
       }
@@ -205,40 +154,22 @@ export default {
       return handleHlsProxy(request);
     }
 
-    m = path.match(/^\/watch\/auto\/([a-z0-9_-]+)\/(sub|dub)\/(\d+(?:\.\d+)?)\/?$/i);
+    m = path.match(/^\/watch\/auto\/(\d+)\/(sub|dub)\/(\d+(?:\.\d+)?)\/?$/i);
     if (m) {
       try {
         const result = await resolveAutoStream(request, { anilistId: m[1], category: m[2], episode: m[3] });
-        return json(result, 200, {
-          "X-Cache": getStreamCacheStatus(result),
-          "Cache-Control": "public, max-age=300, stale-while-revalidate=1800",
-        });
+        return json(result, 200);
       } catch (e) {
-        if (e.disabled) return json(SERVER_3_DISABLED_RESPONSE, e.status ?? 503);
-        return json({ ok: false, success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
-      }
-    }
-
-    m = path.match(/^\/stream\/auto\/([a-z0-9_-]+)\/(sub|dub)\/(\d+(?:\.\d+)?)\/?$/i);
-    if (m) {
-      try {
-        return await handleAutoStreamRequest(request, { anilistId: m[1], category: m[2], episode: m[3] });
-      } catch (e) {
-        if (e.disabled) return json(SERVER_3_DISABLED_RESPONSE, e.status ?? 503);
-        return json({ ok: false, success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
+        return json({ success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
       }
     }
 
     if (/^\/api\/stream\/resolve\/?$/i.test(path)) {
       try {
         const result = await resolveAutoStream(request);
-        return json(result, 200, {
-          "X-Cache": getStreamCacheStatus(result),
-          "Cache-Control": "public, max-age=300, stale-while-revalidate=1800",
-        });
+        return json(result, 200);
       } catch (e) {
-        if (e.disabled) return json(SERVER_3_DISABLED_RESPONSE, e.status ?? 503);
-        return json({ ok: false, success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
+        return json({ success: false, error: e.message, ...(e.details ? { details: e.details } : {}) }, e.status ?? 500);
       }
     }
 
@@ -248,14 +179,10 @@ export default {
 
     m = path.match(/^\/api\/([a-z0-9_-]+)\/download\/?$/i);
     if (m) {
-      if (!ENABLE_SERVER_3 && m[1].toLowerCase() === "nxsha") {
-        return json(SERVER_3_DISABLED_RESPONSE, 503);
-      }
       try {
         const result = await resolveEpisodeDownloads(request, m[1]);
         return json(result, 200);
       } catch (e) {
-        if (e.disabled) return json(SERVER_3_DISABLED_RESPONSE, e.status ?? 503);
         return json({ success: false, error: e.message }, e.status ?? 500);
       }
     }
@@ -265,7 +192,6 @@ export default {
         const result = await resolveEpisodeDownloads(request, null);
         return json(result, 200);
       } catch (e) {
-        if (e.disabled) return json(SERVER_3_DISABLED_RESPONSE, e.status ?? 503);
         return json({ success: false, error: e.message }, e.status ?? 500);
       }
     }
@@ -330,30 +256,22 @@ export default {
       return animesaltHandler.fetch(request);
     }
 
-    m = path.match(/^\/watch\/nxsha\/([^/]+)\/(sub|dub)\/([^/]+)\/?$/i);
+    m = path.match(/^\/watch\/nxsha\/(\d+)\/(sub|dub)\/([^/]+)\/?$/i);
     if (m) {
-      if (!ENABLE_SERVER_3) {
-        return json(SERVER_3_DISABLED_RESPONSE, 503);
-      }
       const [, id, audio, ep] = m;
       const origin = getPublicBaseUrl(request);
       const lang = (url.searchParams.get("lang") ?? "").trim().toLowerCase() || "default";
       const tmdbId = (url.searchParams.get("tmdbId") ?? "").trim();
-      const imdbId = (url.searchParams.get("imdbId") ?? url.searchParams.get("imdb_id") ?? "").trim();
       const season = (url.searchParams.get("season") ?? "").trim();
       const qEp = (url.searchParams.get("ep") ?? "").trim();
-      const mediaType = (url.searchParams.get("type") ?? "").trim();
       return cachedWatch(
-        `watch:nxsha:${origin}:${id}:${audio}:${ep}:${lang}:${tmdbId}:${imdbId}:${season}:${qEp}:${mediaType}`,
+        `watch:nxsha:${origin}:${id}:${audio}:${ep}:${lang}:${tmdbId}:${season}:${qEp}`,
         () => nxshaHandler.fetch(request),
         SIGNED_STREAM_WATCH_TTL
       );
     }
 
     if (/^\/stream\/nxsha\//i.test(path)) {
-      if (!ENABLE_SERVER_3) {
-        return json(SERVER_3_DISABLED_RESPONSE, 503);
-      }
       return nxshaHandler.fetch(request);
     }
 
@@ -362,21 +280,23 @@ export default {
     const apiInfoPayload = {
       name: `7Anime API ${env?.API_VERSION ?? "unknown"}`,
       cache: _CACHE_ENABLED,
-      server3Enabled: ENABLE_SERVER_3,
-      providers: ENABLE_SERVER_3
-        ? ["anihq", "anikoto", "pahenime", "anipm", "animesalt", "nxsha"]
-        : ["anihq", "anikoto", "pahenime", "anipm", "animesalt"],
+      providers: [
+        "anihq",
+        "anikoto",
+        "pahenime",
+        "anipm",
+        "animesalt",
+        "nxsha",
+      ],
       server1Providers: ["anipm", "pahenime", "anikoto", "anihq"],
-      server2Providers: ["animesalt"],
-      server3Providers: ENABLE_SERVER_3 ? ["nxsha"] : [],
+      server2Providers: ["animesalt", "nxsha"],
       routes: [
         "/api-info",
         "/map/:anilistId",
         "/episodes/:anilistId",
         "/episodes/:provider[/:provider...]/:anilistId?map=true|false&tmdbId=...&season=...",
-        "/watch/auto/:anilistId/sub|dub/:episode?server=1|2|3&lang=hin&tmdbId=...&season=...",
-        "/stream/auto/:anilistId/sub|dub/:episode?server=1|2|3&lang=hin",
-        "/api/stream/resolve?anilistId=...&episode=...&category=sub|dub&server=1|2|3&tmdbId=...&season=...",
+        "/watch/auto/:anilistId/sub|dub/:episode?tmdbId=...&season=...&s2Provider=animesalt|nxsha",
+        "/api/stream/resolve?anilistId=...&episode=...&category=sub|dub&tmdbId=...&season=...",
         "/proxy/hls?url=...&ref=...",
         "/api/animesalt/languages/:episodeId",
         "/api/:provider/download?episodeId=...&server=...&category=sub|dub",

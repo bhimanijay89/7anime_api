@@ -86,7 +86,7 @@ export function normalizeTargetUrl(rawUrl) {
   }
 }
 
-export function buildHlsProxyUrl(origin, targetUrl, referer = "", ua = "", lang = "") {
+export function buildHlsProxyUrl(origin, targetUrl, referer = "", ua = "") {
   const normalizedTarget = normalizeTargetUrl(targetUrl);
   if (!normalizedTarget) return "";
   const url = new URL("/proxy/hls", origin);
@@ -94,75 +94,12 @@ export function buildHlsProxyUrl(origin, targetUrl, referer = "", ua = "", lang 
   const normRef = normalizeTargetUrl(referer);
   if (normRef) url.searchParams.set("ref", normRef);
   if (ua) url.searchParams.set("ua", ua);
-  if (lang) url.searchParams.set("lang", String(lang).trim().toLowerCase());
   return url.href;
 }
 
-const HLS_LANG_REGEX = {
-  hi: /\b(?:hi|hin|hindi|hi-in)\b/i,
-  hin: /\b(?:hi|hin|hindi|hi-in)\b/i,
-  en: /\b(?:en|eng|english)\b/i,
-  eng: /\b(?:en|eng|english)\b/i,
-  ja: /\b(?:ja|jpn|jp|japanese|original)\b/i,
-  jpn: /\b(?:ja|jpn|jp|japanese|original)\b/i,
-  ta: /\b(?:ta|tam|tamil)\b/i,
-  tam: /\b(?:ta|tam|tamil)\b/i,
-  te: /\b(?:te|tel|telugu)\b/i,
-  tel: /\b(?:te|tel|telugu)\b/i,
-  kn: /\b(?:kn|kan|kannada)\b/i,
-  kan: /\b(?:kn|kan|kannada)\b/i,
-  ml: /\b(?:ml|mal|malayalam)\b/i,
-  mal: /\b(?:ml|mal|malayalam)\b/i,
-  bn: /\b(?:bn|ben|bengali|bangla)\b/i,
-  ben: /\b(?:bn|ben|bengali|bangla)\b/i,
-  mr: /\b(?:mr|mar|marathi)\b/i,
-  mar: /\b(?:mr|mar|marathi)\b/i,
-  ko: /\b(?:ko|kor|korean)\b/i,
-  fr: /\b(?:fr|fra|fre|french)\b/i,
-  es: /\b(?:es|spa|spanish)\b/i,
-};
-
-function normalizeTagLang(raw) {
-  const s = String(raw || "").trim().toLowerCase();
-  if (/^(?:hi|hin|hindi|hi-in)$/i.test(s)) return "hi";
-  if (/^(?:en|eng|english)$/i.test(s)) return "en";
-  if (/^(?:ja|jpn|jp|japanese)$/i.test(s)) return "ja";
-  if (/^(?:ta|tam|tamil)$/i.test(s)) return "ta";
-  if (/^(?:te|tel|telugu)$/i.test(s)) return "te";
-  if (/^(?:kn|kan|kannada)$/i.test(s)) return "kn";
-  if (/^(?:ml|mal|malayalam)$/i.test(s)) return "ml";
-  return s;
-}
-
-function matchesAudioTagLang(line, langCode) {
-  const code = normalizeTagLang(langCode);
-  if (!code) return false;
-  const re = HLS_LANG_REGEX[code] || new RegExp(`\\b${code.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i");
-  const langAttr = line.match(/\bLANGUAGE="([^"]*)"/i)?.[1] || "";
-  const nameAttr = line.match(/\bNAME="([^"]*)"/i)?.[1] || "";
-  return re.test(langAttr) || re.test(nameAttr);
-}
-
-function setAudioLineDefault(line, isDefault) {
-  const flag = isDefault ? "YES" : "NO";
-  let updated = /\bDEFAULT=(?:YES|NO)\b/i.test(line)
-    ? line.replace(/\bDEFAULT=(?:YES|NO)\b/i, `DEFAULT=${flag}`)
-    : `${line},DEFAULT=${flag}`;
-  if (isDefault) {
-    updated = /\bAUTOSELECT=(?:YES|NO)\b/i.test(updated)
-      ? updated.replace(/\bAUTOSELECT=(?:YES|NO)\b/i, "AUTOSELECT=YES")
-      : `${updated},AUTOSELECT=YES`;
-  }
-  return updated;
-}
-
-function rewritePlaylist(text, parentUrl, requestOrigin, referer, ua, preferredLang = "") {
+function rewritePlaylist(text, parentUrl, requestOrigin, referer, ua) {
   let seenHeader = false;
   const out = [];
-  const rawLines = text.split(/\r?\n/);
-  const hasMatchingAudio = preferredLang
-    && rawLines.some((l) => /^#EXT-X-MEDIA:/i.test(l.trim()) && /\bTYPE=AUDIO\b/i.test(l) && matchesAudioTagLang(l, preferredLang));
-  let matchedDefaultSet = false;
 
   const proxyUri = (rawUri) => {
     try {
@@ -179,7 +116,7 @@ function rewritePlaylist(text, parentUrl, requestOrigin, referer, ua, preferredL
     }
   };
 
-  for (const rawLine of rawLines) {
+  for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (/^#EXTM3U$/i.test(line)) {
       if (seenHeader) continue;
@@ -192,13 +129,7 @@ function rewritePlaylist(text, parentUrl, requestOrigin, referer, ua, preferredL
       continue;
     }
     if (line.startsWith("#")) {
-      let processed = rawLine;
-      if (hasMatchingAudio && /^#EXT-X-MEDIA:/i.test(line) && /\bTYPE=AUDIO\b/i.test(line)) {
-        const isMatch = !matchedDefaultSet && matchesAudioTagLang(line, preferredLang);
-        if (isMatch) matchedDefaultSet = true;
-        processed = setAudioLineDefault(processed, isMatch);
-      }
-      out.push(processed.replace(/URI="([^"]+)"/gi, (_, uri) => `URI="${proxyUri(uri)}"`));
+      out.push(rawLine.replace(/URI="([^"]+)"/gi, (_, uri) => `URI="${proxyUri(uri)}"`));
       continue;
     }
     out.push(proxyUri(line));
@@ -270,14 +201,10 @@ export async function handleHlsProxy(request) {
   const rawRef = reqUrl.searchParams.get("ref") || reqUrl.searchParams.get("referer") || "";
   const referer = normalizeTargetUrl(rawRef) || `${target.origin}/`;
   const customUa = (reqUrl.searchParams.get("ua") || "").trim();
-  const preferredLang = (reqUrl.searchParams.get("lang") || "").trim().toLowerCase();
   const userAgent = customUa || DEFAULT_UA;
   const isAsCdn = /^as-cdn\d*\.[a-z0-9-]+$/i.test(target.hostname);
-  const isNitrox = /itsnitrox\.tech/i.test(target.hostname);
   const dropRef = shouldDropReferer(target);
   const ravokOrigin = rawRef && /ravok/i.test(rawRef) ? new URL(referer).origin : "https://ravok.buzz";
-  const nitroxReferer = rawRef && /nxsha/i.test(rawRef) ? referer : "https://nxsha.space/";
-  const nitroxOrigin = new URL(nitroxReferer).origin;
 
   const headers = dropRef
     ? {
@@ -290,23 +217,16 @@ export async function handleHlsProxy(request) {
           Accept: "*/*",
           Origin: ravokOrigin,
         }
-      : isNitrox
-        ? {
-            "User-Agent": userAgent,
-            Accept: "*/*",
-            Referer: nitroxReferer,
-            Origin: nitroxOrigin,
-          }
-        : {
-            "User-Agent": userAgent,
-            Accept: "*/*",
-            Referer: referer,
-            Origin: new URL(referer).origin,
-          };
+      : {
+          "User-Agent": userAgent,
+          Accept: "*/*",
+          Referer: referer,
+          Origin: new URL(referer).origin,
+        };
   const range = request.headers.get("range");
   if (range && !dropRef) headers.Range = range;
 
-  const manifestCacheKey = `${publicOrigin}:${target.href}:${referer}:${customUa}:${preferredLang}`;
+  const manifestCacheKey = `${publicOrigin}:${target.href}:${referer}:${customUa}`;
   if (request.method === "GET" && !range) {
     const cached = manifestCache.get(manifestCacheKey);
     if (cached && cached.expiresAt > Date.now()) {
@@ -314,7 +234,7 @@ export async function handleHlsProxy(request) {
         status: 200,
         headers: corsHeaders({
           "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
-          "Cache-Control": "no-store",
+          "Cache-Control": "private, max-age=30",
           "X-Proxy-Cache": "HIT",
         }),
       });
@@ -323,17 +243,15 @@ export async function handleHlsProxy(request) {
 
   const performFetch = async () => {
     const needsWreq = target.hostname.includes("settlar.io") || target.hostname.includes("anipm");
-    const fetchTimeoutMs = fromPlaylist ? 25_000 : 8000;
     const upstream = needsWreq
       ? await wreqFetch(target.href, {
           session: "anipm",
           browser: "chrome_149",
           os: "windows",
-          timeoutMs: fetchTimeoutMs,
           method: request.method,
           headers,
         })
-      : await fetchWithRetry(target.href, { method: request.method, headers, redirect: "follow" }, fetchTimeoutMs, 1);
+      : await fetchWithRetry(target.href, { method: request.method, headers, redirect: "follow" }, 8000, 1);
 
     if (!upstream.ok) {
       return { errorStatus: upstream.status >= 400 ? upstream.status : 502 };
@@ -341,117 +259,33 @@ export async function handleHlsProxy(request) {
 
     const isObfuscatedSegment = isObfuscatedMediaCdnUrl(target) || (fromPlaylist && !target.pathname.toLowerCase().endsWith(".m3u8"));
     if (request.method === "HEAD") {
-      const isHeadManifest = target.pathname.toLowerCase().endsWith(".m3u8");
-      const headType = isHeadManifest
+      const headType = target.pathname.toLowerCase().endsWith(".m3u8")
         ? "application/vnd.apple.mpegurl; charset=utf-8"
         : isObfuscatedSegment
           ? "video/mp2t"
           : upstream.headers.get("content-type") ?? "application/octet-stream";
-      const upAcceptRanges = upstream.headers.get("accept-ranges") || "";
-      const headHeaders = {
-        "Content-Type": headType,
-        "Cache-Control": isHeadManifest ? "no-store" : "public, max-age=86400, immutable",
-        ...(!isHeadManifest ? { "Accept-Ranges": upAcceptRanges && upAcceptRanges !== "none" ? upAcceptRanges : "bytes" } : {}),
-      };
-      const cl = upstream.headers.get("content-length");
-      if (cl && !isHeadManifest) headHeaders["Content-Length"] = cl;
-      return { isHead: true, status: upstream.status, headHeaders };
-    }
-
-    const passthroughHeaders = {};
-    let upstreamAcceptRanges = "";
-    for (const h of ["content-range", "etag", "last-modified", "content-length"]) {
-      const v = upstream.headers.get(h);
-      if (v) passthroughHeaders[h] = v;
-    }
-    upstreamAcceptRanges = upstream.headers.get("accept-ranges") || "";
-    const upstreamType = upstream.headers.get("content-type") ?? "";
-    const mayBeManifest = !fromPlaylist || /\.m3u8(?:$|\?)/i.test(target.pathname) || /mpegurl/i.test(upstreamType);
-
-    if (!mayBeManifest && upstream.body && typeof upstream.body.getReader === "function") {
-      const reader = upstream.body.getReader();
-      const firstRead = await reader.read();
-      if (firstRead.done || !firstRead.value) {
-        return {
-          isStream: true,
-          status: upstream.status,
-          stream: new ReadableStream({ start(c) { c.close(); } }),
-          firstBuf: Buffer.alloc(0),
-          firstText: "",
-          upstreamType,
-          isObfuscatedSegment,
-          passthroughHeaders,
-        };
-      }
-
-      const rawFirst = Buffer.from(firstRead.value);
-      const cleanFirst = stripFakePngPrefix(rawFirst);
-      const firstText = cleanFirst.subarray(0, 512).toString("utf8").replace(/^\uFEFF/, "").trimStart();
-
-      if (firstText.startsWith("#EXTM3U")) {
-        const chunks = [cleanFirst];
-        while (true) {
-          const next = await reader.read();
-          if (next.done || !next.value) break;
-          chunks.push(Buffer.from(next.value));
-        }
-        const fullText = Buffer.concat(chunks).toString("utf8").replace(/^\uFEFF/, "").trimStart();
-        const rewritten = rewritePlaylist(fullText, upstream.url || target.href, publicOrigin, referer, customUa, preferredLang);
-        return { isManifest: true, body: rewritten };
-      }
-
-      // If fake-PNG header was stripped, dropped bytes invalidate upstream content-length
-      if (cleanFirst.length !== rawFirst.length) {
-        delete passthroughHeaders["content-length"];
-      }
-
-      const bodyStream = new ReadableStream({
-        start(controller) {
-          if (cleanFirst.length > 0) controller.enqueue(cleanFirst);
-        },
-        async pull(controller) {
-          try {
-            const { value, done } = await reader.read();
-            if (done || !value) {
-              controller.close();
-              return;
-            }
-            controller.enqueue(value);
-          } catch (err) {
-            controller.error(err);
-          }
-        },
-        cancel() {
-          return reader.cancel().catch(() => {});
-        },
-      });
-
-      return {
-        isStream: true,
-        status: upstream.status,
-        stream: bodyStream,
-        firstBuf: cleanFirst,
-        firstText,
-        upstreamType,
-        isObfuscatedSegment,
-        passthroughHeaders,
-        upstreamAcceptRanges,
-      };
+      return { isHead: true, status: upstream.status, headType };
     }
 
     const rawBuf = Buffer.from(await upstream.arrayBuffer());
     const buf = stripFakePngPrefix(rawBuf);
     const text = buf.toString("utf8").replace(/^\uFEFF/, "").trimStart();
+    const upstreamType = upstream.headers.get("content-type") ?? "";
     const looksLikeM3u8 = text.startsWith("#EXTM3U");
 
     if (looksLikeM3u8) {
-      const rewritten = rewritePlaylist(text, upstream.url || target.href, publicOrigin, referer, customUa, preferredLang);
+      const rewritten = rewritePlaylist(text, upstream.url || target.href, publicOrigin, referer, customUa);
       if (request.method === "GET" && !range) {
         setBoundedManifest(manifestCacheKey, { body: rewritten, expiresAt: Date.now() + MANIFEST_TTL_MS });
       }
       return { isManifest: true, body: rewritten };
     }
 
+    const passthroughHeaders = {};
+    for (const h of ["content-range", "accept-ranges", "etag", "last-modified"]) {
+      const v = upstream.headers.get(h);
+      if (v) passthroughHeaders[h] = v;
+    }
     return {
       isManifest: false,
       status: upstream.status,
@@ -460,7 +294,6 @@ export async function handleHlsProxy(request) {
       upstreamType,
       isObfuscatedSegment,
       passthroughHeaders,
-      upstreamAcceptRanges,
     };
   };
 
@@ -476,7 +309,7 @@ export async function handleHlsProxy(request) {
     if (result.isHead) {
       return new Response(null, {
         status: result.status,
-        headers: corsHeaders(result.headHeaders),
+        headers: corsHeaders({ "Content-Type": result.headType }),
       });
     }
     if (result.isManifest) {
@@ -484,39 +317,9 @@ export async function handleHlsProxy(request) {
         status: 200,
         headers: corsHeaders({
           "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
-          "Cache-Control": "no-store",
+          "Cache-Control": "private, max-age=30",
         }),
       });
-    }
-
-    if (result.isStream) {
-      const { stream, firstBuf, firstText, upstreamType, isObfuscatedSegment, passthroughHeaders } = result;
-      const looksLikeTs = isTransportStream(firstBuf)
-        || firstBuf[0] === 0x47
-        || (isObfuscatedSegment && firstBuf.length > 0 && !firstText.startsWith("<") && !firstText.startsWith("{"));
-      const contentType = looksLikeTs
-        ? "video/mp2t"
-        : /\.m4s(?:$|\?)/i.test(target.pathname) || isIsoBmffSegment(firstBuf)
-          ? "video/iso.segment"
-          : /\.mp4(?:$|\?)/i.test(target.pathname)
-            ? "video/mp4"
-            : /\.aac(?:$|\?)/i.test(target.pathname)
-              ? "audio/aac"
-              : /\.vtt(?:$|\?)/i.test(target.pathname)
-                ? "text/vtt; charset=utf-8"
-                : upstreamType || "application/octet-stream";
-
-      const isImmutableSegment = looksLikeTs
-        || isObfuscatedSegment
-        || /\.(?:ts|m4s|mp4|aac|key)(?:$|\?)/i.test(target.pathname);
-
-      const outHeaders = corsHeaders({
-        "Content-Type": contentType,
-        "Accept-Ranges": (result.upstreamAcceptRanges && result.upstreamAcceptRanges !== "none") ? result.upstreamAcceptRanges : "bytes",
-        "Cache-Control": isImmutableSegment ? "public, max-age=86400, immutable" : "private, max-age=60",
-        ...passthroughHeaders,
-      });
-      return new Response(stream, { status: result.status, headers: outHeaders });
     }
 
     const { buf, text, upstreamType, isObfuscatedSegment, passthroughHeaders } = result;
@@ -535,14 +338,9 @@ export async function handleHlsProxy(request) {
               ? "text/vtt; charset=utf-8"
               : upstreamType || "application/octet-stream";
 
-    const isImmutableSegment = looksLikeTs
-      || isObfuscatedSegment
-      || /\.(?:ts|m4s|mp4|aac|key)(?:$|\?)/i.test(target.pathname);
-
     const outHeaders = corsHeaders({
       "Content-Type": contentType,
-      "Accept-Ranges": (result.upstreamAcceptRanges && result.upstreamAcceptRanges !== "none") ? result.upstreamAcceptRanges : "bytes",
-      "Cache-Control": isImmutableSegment ? "public, max-age=86400, immutable" : "private, max-age=60",
+      "Cache-Control": "private, max-age=60",
       ...passthroughHeaders,
     });
 
